@@ -49,6 +49,13 @@ FIXES: dict[str, list[tuple[str, str]]] = {
             "v1/attention/backends/flashinfer.py",
             "def update_draft_decode_metadata",
         ),
+        # the grant stays off for a non-causal drafter: its FI prefill-wrapper
+        # plan is not advanced in-graph (a drop: DFlash2 at c>=2 / graphed c1
+        # replays a stale plan, ~0 acceptance, no error)
+        (
+            "v1/attention/backends/flashinfer.py",
+            "and not vllm_config.attention_config.use_non_causal",
+        ),
     ],
     "thor fused draft-decode: T5 work-plan refresh on the FULL-graph replay path": [
         # The FULL branch of _run_fused_multi_step_decode must rebuild the
@@ -161,6 +168,67 @@ FIXES: dict[str, list[tuple[str, str]]] = {
             "models/inkling2/nvidia/vision.py",
             "MJOLNIR_INKLING2_FA4_REL",
         ),
+    ],
+    "thor inkling2 DFlash2 drafter": [
+        # a drop of any one silently degrades the drafter (wrong selector
+        # cap, un-normalized draft embeddings, or target states off by one
+        # visit): it still drafts, with low acceptance
+        (
+            "model_executor/models/qwen3_dflash2.py",
+            "def _selector_softcap_mode(",
+        ),
+        (
+            "model_executor/models/qwen3_dflash2.py",
+            "def attach_target(",
+        ),
+        (
+            "v1/worker/gpu/spec_decode/dflash2/speculator.py",
+            "attach_target(target_model)",
+        ),
+        (
+            "v1/worker/gpu/spec_decode/eagle/eagle3_utils.py",
+            "def _is_inkling2_target(",
+        ),
+    ],
+    "thor inkling2 adaptive verify width (MJOLNIR_ADAPTIVE_VERIFY)": [
+        # the three hooks + the policy; a partial apply would mark rows dead
+        # without clamping (wrong tokens) or clamp without marking (no gain)
+        ("v1/worker/gpu/model_runner.py", "_avw_mark(self, input_batch, batch_req_state)"),
+        ("v1/worker/gpu/model_runner.py", "_avw_clamp(input_batch, num_sampled, num_rejected)"),
+        ("v1/worker/gpu/model_runner.py", "_avw_policy(self, input_batch, draft_tokens)"),
+        ("v1/worker/gpu/model_runner.py", "def _avw_policy(runner, input_batch, draft_tokens):"),
+    ],
+    "thor dflash skip target draft-layer metadata (MJOLNIR_SKIP_TARGET_DRAFT_METADATA)": [
+        ("v1/worker/gpu/model_runner.py", "def _mjolnir_skip_target_draft_metadata(speculator) -> bool:"),
+        ("v1/worker/gpu/model_runner.py", "elif _mjolnir_skip_target_draft_metadata(self.speculator):"),
+    ],
+    "thor inkling sconv shared seq metadata (MJOLNIR_SCONV_SHARED_SEQ_META)": [
+        ("models/inkling/nvidia/sconv_swa_attn.py", "MJOLNIR_SCONV_SHARED_SEQ_META"),
+    ],
+    "thor inkling2 prefill CuTe-DSL experts (MJOLNIR_INKLING2_PREFILL_CUTEDSL)": [
+        # the pack builder, the build hook ahead of the Humming conversion,
+        # the forward dispatch, and the capture guard
+        ("models/inkling2/nvidia/moe.py", "class PrefillCuteDslExperts:"),
+        ("models/inkling2/nvidia/moe.py", "prefill_cutedsl = _prefill_cutedsl_config()"),
+        ("models/inkling2/nvidia/moe.py", "return self.prefill_cutedsl(x, ids, gammas)"),
+        ("models/inkling2/nvidia/moe.py", "not torch.cuda.is_current_stream_capturing()"),
+    ],
+    "thor inkling2 ll110 launch tables (MJOLNIR_INKLING2_NO_LL110_TABLE)": [
+        ("models/inkling2/nvidia/ops/ll_gemm_sm120.py", "_SM110_LL"),
+        ("models/inkling2/nvidia/ops/ll_gemm_sm120.py", "MJOLNIR_INKLING2_LL110_M32"),
+    ],
+    "thor inkling2 fp8 dense weights (MJOLNIR_INKLING2_FP8_DENSE)": [
+        # the kernel scale hook, the converter, and every call site: a partial
+        # apply frees a bf16 weight some path still reads, or leaves it unused
+        ("models/inkling2/nvidia/ops/ll_gemm_sm120.py", "acc *= tl.load(WS + (b * SWSB + cols), cols < N, other=0)[None, :]"),
+        ("models/inkling2/nvidia/ops/ll_gemm_sm120.py", "_SM110_LL8"),
+        ("models/inkling2/nvidia/ops/fp8_dense.py", 'ENV = "MJOLNIR_INKLING2_FP8_DENSE"'),
+        ("models/inkling2/nvidia/attention.py", "return self._project_fp8(x_q, x_k, x_v, w8)"),
+        ("models/inkling2/nvidia/attention.py", "return fp8_dense.linear(output, w8, out=out)"),
+        ("models/inkling2/nvidia/attention.py", 'fp8_dense.convert(conv, "weight_proj", None, conv.weight_proj)'),
+        ("models/inkling2/nvidia/sconv.py", 'w8 = getattr(self, "weight_proj_fp8", None)'),
+        ("models/inkling2/nvidia/loop.py", 'down8 = getattr(self, "controller_down_fp8", None)'),
+        ("models/inkling2/nvidia/loop.py", 'names = ("controller_down", "controller_gain_forget")'),
     ],
     "thor inkling2 ll120 gate widen": [
         # a drop reverts the low-M linear to plain F.linear on 110

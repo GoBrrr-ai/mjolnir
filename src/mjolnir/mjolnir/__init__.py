@@ -81,7 +81,10 @@ def register() -> None:
         register_backend(enum[BACKEND_NAME], BACKEND_PATH)
     register_backend(enum.CUSTOM, BACKEND_PATH)
     # opt-in lm_head experiments (fp8 head, trimmed draft vocabulary)
-    if os.environ.get("MJOLNIR_LM_HEAD", "").strip() or os.environ.get("MJOLNIR_DRAFT_VOCAB", "").strip():
+    if any(
+        os.environ.get(k, "").strip()
+        for k in ("MJOLNIR_LM_HEAD", "MJOLNIR_DRAFT_VOCAB", "MJOLNIR_DFLASH2_CANDIDATE_HEAD")
+    ):
         try:
             from .lmhead import install_hooks
 

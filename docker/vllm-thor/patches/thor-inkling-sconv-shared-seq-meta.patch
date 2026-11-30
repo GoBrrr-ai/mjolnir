@@ -1,0 +1,98 @@
+--- a/vllm/models/inkling/nvidia/sconv_swa_attn.py
++++ b/vllm/models/inkling/nvidia/sconv_swa_attn.py
+@@ -41,6 +41,44 @@
+ _K, _V, _ATTN, _MLP = 0, 1, 2, 3
+ 
+ 
++class _SharedSeqMetadata:
++    """seq_idx / query_start buffers shared by every sconv metadata builder of
++    one model runner, plus the identity of the last build's inputs."""
++
++    def __init__(self, max_num_tokens: int, device: torch.device) -> None:
++        self.seq_idx = torch.empty(max_num_tokens, dtype=torch.int32, device=device)
++        self.query_start = torch.empty(
++            max_num_tokens, dtype=torch.int32, device=device
++        )
++        self.qsl_cpu: torch.Tensor | None = None
++        self.key: tuple | None = None
++
++
++_SHARED_SEQ_METADATA: dict[tuple[str, int], _SharedSeqMetadata] = {}
++
++
++def _shared_seq_metadata(
++    vllm_config: VllmConfig, device: torch.device, max_num_tokens: int
++) -> _SharedSeqMetadata | None:
++    """MJOLNIR_SCONV_SHARED_SEQ_META=1: the sconv groups of a step all compute
++    the same per-token seq_idx / query_start (they share query_start_loc and
++    the token counts), so compute it once into shared buffers. Off with
++    microbatching, whose per-ubatch builders see different batches."""
++    import os
++
++    from vllm.v1.worker.ubatch_utils import get_num_ubatches
++
++    if os.environ.get("MJOLNIR_SCONV_SHARED_SEQ_META", "0") != "1":
++        return None
++    if get_num_ubatches(vllm_config.parallel_config) != 1:
++        return None
++    key = (str(torch.device(device)), max_num_tokens)
++    shared = _SHARED_SEQ_METADATA.get(key)
++    if shared is None:
++        shared = _SHARED_SEQ_METADATA[key] = _SharedSeqMetadata(max_num_tokens, device)
++    return shared
++
++
+ @dataclass
+ class InklingSconvMetadata(AttentionMetadata):
+     block_table: torch.Tensor  # [num_reqs, max_blocks] physical blocks per req
+@@ -63,6 +101,11 @@
+         assert isinstance(kv_cache_spec, AttentionSpec)
+         # Persistent per-token buffers for CUDA graph capture.
+         max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
++        self._shared = _shared_seq_metadata(vllm_config, device, max_num_tokens)
++        if self._shared is not None:
++            self.seq_idx_buffer = self._shared.seq_idx
++            self.query_start_buffer = self._shared.query_start
++            return
+         self.seq_idx_buffer = torch.empty(
+             max_num_tokens, dtype=torch.int32, device=device
+         )
+@@ -84,14 +127,34 @@
+         # Per-token seq_idx (owning request) and query_start (first x-row of
+         # that request; the fused kernel uses it to tell same-forward taps,
+         # read from x, from pre-forward taps, read from cache) in one launch.
+-        sconv_seq_metadata(
+-            common_attn_metadata.query_start_loc,
++        # With shared buffers, the other sconv groups of the same
++        # build_attn_metadata call (same query_start_loc tensors, same
++        # counts) reuse the first group's result.
++        key = (
++            common_attn_metadata.query_start_loc.data_ptr(),
+             num_reqs,
+             num_actual_tokens,
+-            self.seq_idx_buffer,
+-            self.query_start_buffer,
+             num_padded_tokens,
+         )
++        shared = self._shared
++        if (
++            shared is None
++            or shared.qsl_cpu is not common_attn_metadata.query_start_loc_cpu
++            or shared.key != key
++        ):
++            sconv_seq_metadata(
++                common_attn_metadata.query_start_loc,
++                num_reqs,
++                num_actual_tokens,
++                self.seq_idx_buffer,
++                self.query_start_buffer,
++                num_padded_tokens,
++            )
++            if shared is not None:
++                # Holding the CPU tensor keeps its identity unique until the
++                # next build replaces it.
++                shared.qsl_cpu = common_attn_metadata.query_start_loc_cpu
++                shared.key = key
+ 
+         return InklingSconvMetadata(
+             block_table=common_attn_metadata.block_table_tensor,

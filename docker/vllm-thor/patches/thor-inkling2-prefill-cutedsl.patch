@@ -1,0 +1,239 @@
+diff --git a/vllm/models/inkling2/nvidia/moe.py b/vllm/models/inkling2/nvidia/moe.py
+--- a/vllm/models/inkling2/nvidia/moe.py
++++ b/vllm/models/inkling2/nvidia/moe.py
+@@ -7,6 +7,7 @@
+ `model.llm.layers.N.mlp` map 1:1 to parameters.
+ """
+ 
++import os
+ from collections.abc import Callable, Sequence
+ from typing import Literal, Protocol
+ 
+@@ -21,6 +22,7 @@
+     tensor_model_parallel_all_reduce,
+ )
+ from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
+ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+ from vllm.model_executor.utils import set_weight_attrs
+ from vllm.platforms import current_platform
+@@ -37,6 +39,144 @@
+ 
+ QuantFormat = Literal["nvfp4", "mxfp8"]
+ 
++logger = init_logger(__name__)
++
++
++# [thor] MJOLNIR_INKLING2_PREFILL_CUTEDSL (thor-inkling2-prefill-cutedsl.patch):
++# eager prefill-sized batches of the NVFP4 routed experts on FlashInfer's
++# CuTe-DSL NVFP4 MoE (sm_110 tcgen05); decode stays on Humming. Opt-in, off
++# unless the env is set to a value other than "" / "0". The threshold counts
++# the batch's tokens (padding included). _MODE: "w4a16" (default; bf16
++# activations, today's Thor numerics) or "w4a4" (the checkpoint's per-token
++# fouroversix activations).
++def _prefill_cutedsl_config() -> tuple[int, str] | None:
++    if os.environ.get("MJOLNIR_INKLING2_PREFILL_CUTEDSL", "0") in ("", "0"):
++        return None
++    mode = os.environ.get("MJOLNIR_INKLING2_PREFILL_CUTEDSL_MODE", "w4a16")
++    assert mode in ("w4a16", "w4a4"), f"PREFILL_CUTEDSL_MODE={mode!r}"
++    min_tokens = os.environ.get("MJOLNIR_INKLING2_PREFILL_CUTEDSL_MIN_TOKENS", "1024")
++    return int(min_tokens), mode
++
++
++class PrefillCuteDslExperts:
++    """The checkpoint's NVFP4 experts in FlashInfer's CuTe-DSL layout.
++
++    Built from the packed checkpoint tensors (no requantization):
++    `w13` rows are element-interleaved (gate0, up0, gate1, ...) -> `[up; gate]`
++    -> 64-row up/gate groups; block scales follow the rows, then get the
++    128x4 swizzle and the MMA view. The per-expert global weight scale
++    `amax / denominator` is the GEMM alpha. In "w4a4" mode the activations
++    are quantized per token with the checkpoint's recipe (fouroversix MAE ==
++    FlashInfer's 4over6, e4m3_max 256): the GEMM1 input here, the GEMM2 input
++    inside FlashInfer. The deterministic finalize (bf16 expert rows, fp32 FMA
++    over the top-k, rounded once) matches `ops.moe.combine`.
++    """
++
++    def __init__(
++        self,
++        w13: torch.Tensor,
++        w13_scale: torch.Tensor,
++        w13_global: torch.Tensor,
++        w2: torch.Tensor,
++        w2_scale: torch.Tensor,
++        w2_global: torch.Tensor,
++        topk: int,
++        gate_cap: float,
++        up_cap: float,
++        mode: str = "w4a16",
++    ) -> None:
++        from flashinfer.quantization.nvfp4_quantization_utils import (
++            NVFP44Over6Config,
++            nvfp4_per_token_scale_inv,
++        )
++
++        from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
++            interleave_linear_and_gate,
++            nvfp4_swizzled_scale_to_cutedsl_mma_view,
++        )
++        from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
++            swizzle_blockscale,
++        )
++
++        num_experts, two_inter, _ = w13.shape
++        hidden = w2.shape[1]
++        # The kernels' tiles: 2I % 128 (interleave), H % 256 (GEMM1 K tile);
++        # Inkling 2 Mini (2I 2304, H 2304) needs no padding.
++        assert two_inter % 128 == 0 and hidden % 256 == 0, (two_inter, hidden)
++
++        def up_gate(t: torch.Tensor) -> torch.Tensor:
++            t = torch.cat((t[:, 1::2], t[:, 0::2]), dim=1)
++            return interleave_linear_and_gate(t, group_size=64, dim=1)
++
++        self.w1 = up_gate(w13)
++        self.w1_sf = nvfp4_swizzled_scale_to_cutedsl_mma_view(
++            swizzle_blockscale(up_gate(w13_scale))
++        )
++        self.w2 = w2.clone()
++        self.w2_sf = nvfp4_swizzled_scale_to_cutedsl_mma_view(
++            swizzle_blockscale(w2_scale.contiguous())
++        )
++        self.w1_alpha = w13_global.float().reshape(num_experts).contiguous()
++        self.w2_alpha = w2_global.float().reshape(num_experts).contiguous()
++        self.mode = mode
++        self.recipe = NVFP44Over6Config(e4m3_max=256, err_mode="MAE")
++        self.inv_scale = nvfp4_per_token_scale_inv(self.recipe)
++        self.fc2_input_scale = torch.full(
++            (1,), self.inv_scale, dtype=torch.float32, device=w13.device
++        )
++        self.num_experts, self.topk = num_experts, topk
++        self.gate_cap, self.up_cap = gate_cap, up_cap
++        self.nbytes = sum(
++            t.untyped_storage().nbytes()
++            for t in (self.w1, self.w1_sf, self.w2, self.w2_sf)
++        )
++
++    def __call__(
++        self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
++    ) -> torch.Tensor:
++        """bf16 [T, H] of `select_experts`' (ids, weights); -1 slots
++        (padding tokens) read no expert and add nothing."""
++        from flashinfer import SfLayout, nvfp4_quantize
++        from flashinfer.fused_moe import cute_dsl_fused_moe
++
++        tokens = x.shape[0]
++        if self.mode == "w4a4":
++            xq, xsf, row_scale = nvfp4_quantize(
++                x,
++                self.inv_scale,
++                sfLayout=SfLayout.layout_linear,
++                per_token_activation=True,
++                nvfp4_4over6=self.recipe,
++            )
++            quant = dict(
++                quant_mode="w4a4",
++                per_token_scale=row_scale,
++                nvfp4_4over6=self.recipe,
++            )
++            x_sf, fc2_input_scale = xsf.unsqueeze(-1), self.fc2_input_scale
++        else:
++            xq, x_sf, fc2_input_scale, quant = x, None, None, dict(quant_mode="w4a16")
++        return cute_dsl_fused_moe(
++            xq,
++            x_sf,
++            ids,
++            weights.view(tokens, self.topk),
++            self.w1,
++            self.w1_sf,
++            self.w1_alpha,
++            fc2_input_scale,
++            self.w2,
++            self.w2_sf,
++            self.w2_alpha,
++            self.num_experts,
++            self.topk,
++            output_dtype=x.dtype,
++            use_fused_finalize=False,
++            situ_beta=self.gate_cap,
++            situ_linear_beta=self.up_cap,
++            **quant,
++        )
++
+ 
+ class ExpertsLoRA(Protocol):
+     """Adds the routed experts' LoRA deltas (`lora.Inkling2MoEWithLoRA`),
+@@ -157,6 +297,10 @@
+             and vllm_config.kernel_config.moe_backend == "humming"
+         )
+         self.humming: HummingExperts | None = None
++        # [thor] MJOLNIR_INKLING2_PREFILL_CUTEDSL: the prefill-batch experts
++        # (`PrefillCuteDslExperts`) and their token threshold, else None.
++        self.prefill_cutedsl: PrefillCuteDslExperts | None = None
++        self.prefill_cutedsl_min_tokens = 0
+         if self.sm100:
+             load_kernels(
+                 (self.w13_weight, self.w2_weight),
+@@ -204,6 +348,45 @@
+     def process_weights_after_loading(self) -> None:
+         if self.sm100 or (self.sm120 and not self.humming_nvfp4):
+             return
++        # [thor] MJOLNIR_INKLING2_PREFILL_CUTEDSL: build the CuTe-DSL copy from
++        # the checkpoint tensors before Humming converts (and frees) them.
++        prefill_cutedsl = _prefill_cutedsl_config()
++        if (
++            prefill_cutedsl is not None
++            and self.nvfp4
++            and not self.humming_nvfp4
++            and current_platform.is_device_capability_family(110)
++        ):
++            if self.ep_size != 1:
++                logger.warning_once(
++                    "MJOLNIR_INKLING2_PREFILL_CUTEDSL: TP1 only (TP size %d); "
++                    "prefill stays on Humming",
++                    self.ep_size,
++                )
++            else:
++                min_tokens, mode = prefill_cutedsl
++                (amax13, den13), (amax2, den2) = self.scales("w13"), self.scales("w2")
++                self.prefill_cutedsl = PrefillCuteDslExperts(
++                    self.w13_weight.data,
++                    self.w13_weight_scale.data,
++                    (amax13 / den13).data,
++                    self.w2_weight.data,
++                    self.w2_weight_scale.data,
++                    (amax2 / den2).data,
++                    self.topk,
++                    self.gate_cap,
++                    self.up_cap,
++                    mode,
++                )
++                self.prefill_cutedsl_min_tokens = min_tokens
++                logger.info_once(
++                    "MJOLNIR_INKLING2_PREFILL_CUTEDSL: NVFP4 experts on CuTe-DSL "
++                    "%s for eager batches >= %d tokens (+%.2f GiB per NVFP4 "
++                    "layer, beside the Humming copy)",
++                    mode.upper(),
++                    min_tokens,
++                    self.prefill_cutedsl.nbytes / 2**30,
++                )
+         weights = {}
+         for name in ("w13", "w2"):
+             amax, denominator = self.scales(name)
+@@ -292,6 +475,17 @@
+         else:
+             assert self.humming is not None, "process_weights_after_loading"
+             ids, gammas, src2dst = routing
++            # [thor] MJOLNIR_INKLING2_PREFILL_CUTEDSL: prefill-sized eager
++            # batches (never under CUDA-graph capture) on CuTe-DSL; it returns
++            # the combined bf16 [T, H] itself (TP1: no all-reduce).
++            if (
++                self.prefill_cutedsl is not None
++                and reduce
++                and push is None
++                and x.shape[0] >= self.prefill_cutedsl_min_tokens
++                and not torch.cuda.is_current_stream_capturing()
++            ):
++                return self.prefill_cutedsl(x, ids, gammas)
+             down = self.humming(
+                 x,
+                 ids,
