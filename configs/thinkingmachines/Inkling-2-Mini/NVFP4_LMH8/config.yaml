@@ -25,7 +25,8 @@ served-model-name: thinkingmachines/Inkling-2-Mini
 
 dtype: bfloat16
 
-max-model-len: 204800
+# 393216 synced from NVFP4_FP8KV_DFLASH2 (C=2 measured there; own concurrency unverified)
+max-model-len: 393216
 max-num-seqs: 8
 max-num-batched-tokens: 8192
 gpu-memory-utilization: 0.95
