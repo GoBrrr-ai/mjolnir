@@ -89,6 +89,11 @@ cute/tml runtime paths need no ext (scratch tree `.fa110/`, untracked).
   (bf16 KV, native DSpark K=7 probabilistic, `inkling` parsers).
 - `configs/thinkingmachines/Inkling-2-Mini/NVFP4_LMH8/` — the fp8-head
   experiment (`MJOLNIR_LM_HEAD=fp8` via the user-managed `.env` sidecar).
+- `configs/thinkingmachines/Inkling-2-Mini/NVFP4_FP8KV_DFLASH2/` — the DFlash2
+  drafter + the Thor decode stack (graphed draft, fp8 candidate shortlist, adaptive
+  verify width, CuTe-DSL prefill experts): c1 78.7 tok/s vs DSpark's 54.4 on the
+  same client. `…_FP8D` adds FP8 dense weights (experimental: Hard Mode −12.5 in `bench accuracy`). The
+  stack, the measurements and the closed fronts: [`../inkling2-thor-dflash2.md`](../inkling2-thor-dflash2.md).
 
 ## Open after this branch
 
@@ -98,7 +103,9 @@ cute/tml runtime paths need no ext (scratch tree `.fa110/`, untracked).
    model-table-driven; inkling entries pending) — then the K sweep
    (5/6/7) and the DSpark acceptance baseline on Thor.
 3. The capyctl-style fp8-attention reproduction (vLLM-shape) — the biggest
-   bandwidth lever the looped arc offers.
+   bandwidth lever the looped arc offers. **Done as `thor-inkling2-fp8dense.patch`**
+   (W8A16 qkvr/wo_ud/controllers/sconv, opt-in); its accuracy run is open
+   ([`../inkling2-thor-dflash2.md`](../inkling2-thor-dflash2.md)).
 4. The VT64K-for-DSpark hook and the fp6-KV inkling path.
 5. The device canaries (`mjolnir image gates`) on the day the GPU window
    opens; the build-time gates are green.

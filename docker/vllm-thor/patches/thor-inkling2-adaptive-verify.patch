@@ -1,0 +1,134 @@
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1694,6 +1694,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 else None
+             ),
+         )
++        if _AVW:  # [thor] adaptive verify width: mark this step's dead verify rows
++            _avw_mark(self, input_batch, batch_req_state)
+         if self.pcp_manager is not None:
+             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+         return input_batch
+@@ -2330,6 +2332,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         sampler_output, num_sampled, num_rejected = self.sample(
+             hidden_states, input_batch, grammar_output
+         )
++        if _AVW and input_batch.num_draft_tokens > 0:  # [thor] commit at most L per request
++            _avw_clamp(input_batch, num_sampled, num_rejected)
+ 
+         if self.pp_handler is not None:
+             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+@@ -2449,6 +2453,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++            if _AVW:  # [thor] next step's live-row count per request
++                _avw_policy(self, input_batch, draft_tokens)
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
+@@ -2679,3 +2685,103 @@ def sort_batch_req_ids(
+         num,
+     )
+     return sorted(num_tokens_per_req, key=key)
++
++
++# ---- [thor] adaptive verify width (MJOLNIR_ADAPTIVE_VERIFY=1; off = stock) ----------------------------------------
++# Ported from runtimenoteslabs/home-ai-lab vllm/overlay/make_b_policy_runner.py (MIT, NOTICE): for a pure
++# decode batch with K drafts per request, verify rows past each request's live count L are marked as padding,
++# so the MoE routes them to no expert (VLLM_MOE_SKIP_PADDING) and reads no expert weights for them; sampling
++# then commits at most L tokens - exact, since rows < L never attend later rows and rejection runs left to
++# right. L comes from the drafter's own walk: survival s_i = prod_{j<=i} q_j of the drafted tokens under the
++# DFlash2 candidate scores, L = 1 + #leading positions with s_i >= theta (MJOLNIR_ADAPTIVE_VERIFY_THETA0 for
++# temperature 0, _THETA1 otherwise). Needs a drafter with a candidate sampler (DFlash2); inert otherwise.
++# All on the GPU, no host syncs.
++import os as _avw_os
++
++_AVW = _avw_os.environ.get("MJOLNIR_ADAPTIVE_VERIFY", "") == "1"
++_AVW_TH0 = float(_avw_os.environ.get("MJOLNIR_ADAPTIVE_VERIFY_THETA0", "0.3"))
++_AVW_TH1 = float(_avw_os.environ.get("MJOLNIR_ADAPTIVE_VERIFY_THETA1", "0.1"))
++_AVW_S = {"init": False, "on": False, "id": None, "active": False}
++
++
++def _avw_init(runner):
++    st = _AVW_S
++    if st["init"]:
++        return st["on"]
++    st["init"] = True
++    if not getattr(envs, "VLLM_MOE_SKIP_PADDING", False):
++        logger.warning("MJOLNIR_ADAPTIVE_VERIFY: needs VLLM_MOE_SKIP_PADDING (dead rows are padding); left off")
++        return False
++    spec = getattr(runner, "speculator", None)
++    k = getattr(getattr(runner, "speculative_config", None), "num_speculative_tokens", None) or 0
++    if spec is None or getattr(spec, "candidate_sampler", None) is None or k < 1:
++        logger.info("MJOLNIR_ADAPTIVE_VERIFY: no candidate-sampling drafter (DFlash2); left off")
++        return False
++    dev, n = runner.device, runner.max_num_reqs
++    st["k"] = k
++    st["policyL"] = torch.full((n,), k + 1, dtype=torch.int32, device=dev)
++    st["stepL"] = torch.full((n,), k + 1, dtype=torch.int32, device=dev)
++    st["ar"] = torch.arange(k + 1, dtype=torch.int32, device=dev)
++    st["on"] = True
++    logger.info("MJOLNIR_ADAPTIVE_VERIFY: on (K=%d, theta T=0 %.3f, T>0 %.3f)", k, _AVW_TH0, _AVW_TH1)
++    return True
++
++
++def _avw_mark(runner, input_batch, batch_req_state):
++    st = _AVW_S
++    st["id"] = id(input_batch)
++    st["active"] = False
++    if not _avw_init(runner):
++        return
++    k, n = st["k"], input_batch.num_reqs
++    nd = batch_req_state.num_draft_tokens_np
++    ns = batch_req_state.num_scheduled_tokens
++    if n == 0 or nd is None or len(ns) != n or len(nd) != n:
++        return
++    if not ((ns == k + 1).all() and (nd == k).all()):
++        return  # prefill in the batch or fewer drafts: left as is
++    if input_batch.is_padding.shape[0] < n * (k + 1):
++        return
++    step_l = st["stepL"][:n]
++    step_l.copy_(st["policyL"].index_select(0, input_batch.idx_mapping[:n]))
++    rows = input_batch.is_padding[: n * (k + 1)].view(n, k + 1)
++    rows.logical_or_(st["ar"].unsqueeze(0) >= step_l.unsqueeze(1))
++    st["active"] = True
++
++
++def _avw_clamp(input_batch, num_sampled, num_rejected):
++    st = _AVW_S
++    assert st["id"] == id(input_batch), "MJOLNIR_ADAPTIVE_VERIFY: sample_tokens got a different InputBatch"
++    if not st["active"]:
++        return
++    n = input_batch.num_reqs
++    ns = num_sampled[:n]
++    old = ns.clone()
++    ns.copy_(torch.minimum(ns, st["stepL"][:n].to(ns.dtype)))
++    num_rejected[:n].add_(old - ns)
++
++
++def _avw_policy(runner, input_batch, draft_tokens):
++    st = _AVW_S
++    n = input_batch.num_reqs
++    if n == 0 or draft_tokens is None or not _avw_init(runner):
++        return
++    idx = input_batch.idx_mapping[:n].long()
++    cs = runner.speculator.candidate_sampler
++    scores = cs.scores[:n].float()  # [n, K, top_k], by batch row
++    temp = runner.sampler.sampling_states.temperature.gpu[idx].float()
++    t = torch.where(temp > 0, temp, torch.ones_like(temp)).view(-1, 1, 1)
++    probs = torch.softmax(scores / t, dim=-1)
++    qmax = probs.max(dim=-1).values  # [n, K]
++    dl = runner.speculator.draft_logits
++    if dl is not None:  # probabilistic drafting: the drafted token's q
++        rows = idx if dl.row_mapping is None else dl.row_mapping[idx].long()
++        hit = cs.cached_candidate_ids[rows] == draft_tokens[:n].long().unsqueeze(-1)
++        q = torch.where(hit.any(-1), (probs * hit).sum(-1), qmax)
++    else:
++        q = qmax
++    surv = torch.cumprod(q, dim=-1)
++    theta = torch.where(temp > 0, torch.full_like(temp, _AVW_TH1), torch.full_like(temp, _AVW_TH0)).view(-1, 1)
++    keep = (surv >= theta).to(torch.int32).cumprod(dim=-1).sum(dim=-1)
++    st["policyL"].index_copy_(0, idx, (keep + 1).to(torch.int32))
++# ---- end [thor] adaptive verify width --------------------------------------------------------------------------

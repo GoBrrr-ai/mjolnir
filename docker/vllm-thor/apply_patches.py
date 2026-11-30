@@ -109,6 +109,53 @@ PATCH_ORDER = [
     # docs/inkling2-thor-run.md; the parked experiments' patches live in
     # the loop ledger / git history.
     "thor-inkling2-ll120gate.patch",
+    # sm_110 launch-constant tables for the #69168 low-M GEMM trio (swept on
+    # Thor; empty table = behaviour-identical). Escape
+    # MJOLNIR_INKLING2_NO_LL110_TABLE; opt-in 32-row path
+    # MJOLNIR_INKLING2_LL110_M32. Same file as ll120gate, after it.
+    "thor-inkling2-ll110tune.patch",
+    # Opt-in FP8 (W8A16) weights for Inkling 2's dense target projections
+    # (qkvr, wo_ud, loop controllers, dynamic sconv taps): e4m3 + fp32 row
+    # scales quantized after load, the bf16 copies freed; fp8 variants of the
+    # #69168 low-M kernels with their own sm_110 table (stock PDL), prefill
+    # dequantizes. MJOLNIR_INKLING2_FP8_DENSE=1; inert unset. Experts, router,
+    # embeddings, lm_head and the drafter are untouched. Needs ll110tune
+    # (touches ll_gemm_sm120.py after it, plus attention/loop/sconv.py).
+    "thor-inkling2-fp8dense.patch",
+    # The DFlash2 drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2):
+    # its selector_softcap_mode "after_correction", the target's embed_norm on
+    # the draft inputs (attach_target, called from the DFlash2 speculator's
+    # load_draft_model) and Inkling's visit-indexed target_layer_ids (no +1
+    # shift in eagle3_utils). Config-driven: inert unless a DFlash2 drafter
+    # serves an inkling2* target. From tonyd2wild's DFlash2 patches (NOTICE),
+    # minus their pre-SM90 torch fallbacks. Touches qwen3_dflash2.py, the
+    # dflash2 speculator and eagle3_utils.py only - order-independent.
+    "thor-inkling2-dflash2.patch",
+    # Adaptive verify width for a candidate-sampling drafter (DFlash2): dead
+    # verify rows marked as padding (no expert reads), sampling clamped to the
+    # live count. Opt-in MJOLNIR_ADAPTIVE_VERIFY=1, inert otherwise. Ported from
+    # runtimenoteslabs/home-ai-lab (NOTICE). Touches v1/worker/gpu/model_runner.py
+    # only (no other patch does) - order-independent.
+    "thor-inkling2-adaptive-verify.patch",
+    # Skip the target step's attention metadata for a DFlash-family drafter's
+    # layers (they build their own; the target's is never read): drops a
+    # blocking seq_lens.cpu() + a FlashInfer decode plan per step. Opt-in
+    # MJOLNIR_SKIP_TARGET_DRAFT_METADATA=1 (reuses upstream's
+    # no_attn_metadata_layer_names, as prefill_context_kv_only does). Touches
+    # v1/worker/gpu/model_runner.py after the adaptive-verify patch (disjoint hunks).
+    "thor-dflash-skip-target-draft-metadata.patch",
+    # The six sconv builders share one seq-metadata buffer pair, built once per
+    # metadata build. Opt-in MJOLNIR_SCONV_SHARED_SEQ_META=1; off with
+    # microbatching. Touches models/inkling/nvidia/sconv_swa_attn.py only.
+    "thor-inkling-sconv-shared-seq-meta.patch",
+    # Inkling 2 NVFP4 routed experts (layers 0-19) on FlashInfer's CuTe-DSL
+    # NVFP4 MoE for eager prefill-sized batches (>= _MIN_TOKENS, default
+    # 1024); decode and every CUDA-graph capture stay on Humming. Opt-in
+    # MJOLNIR_INKLING2_PREFILL_CUTEDSL=1, _MODE w4a16 (default) | w4a4.
+    # sm_110 + TP1 only; +0.53 GiB per NVFP4 layer (a second weight copy).
+    # Needs fi-cutedsl-moe-sm110.patch (FlashInfer side). Touches
+    # models/inkling2/nvidia/moe.py only (no other patch does).
+    "thor-inkling2-prefill-cutedsl.patch",
     # The Mjolnir attention backend name: adds AttentionBackendEnum.MJOLNIR
     # (-> mjolnir.backend.MjolnirAttentionBackend, the mjolnir-kernel
     # package) to v1/attention/backends/registry.py, which no other patch
