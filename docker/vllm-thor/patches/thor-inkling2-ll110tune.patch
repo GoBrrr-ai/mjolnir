@@ -1,0 +1,164 @@
+--- a/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
++++ b/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
+@@ -17,6 +17,46 @@
+ MAX_M = 16
+ _MP = 16
+ _MAX_TILES = 4096
++
++# [thor] thor-inkling2-ll110tune: sm_110 launch constants, written by
++# fill_sm110_table.py from the sweep_dense.py winners (work/item3). A shape
++# the table lacks keeps the stock SM12x constants, so an empty table is
++# behaviour-identical. MJOLNIR_INKLING2_NO_LL110_TABLE (non-empty) ignores
++# the table; MJOLNIR_INKLING2_LL110_M32 (non-empty) also serves 17..32 rows
++# on these kernels (32-row tiles) instead of cuBLAS.
++# (nb, n, k, mp) -> (bn, bk, split, num_warps, num_stages, pdl)
++_SM110_LL: dict[tuple[int, int, int, int], tuple[int, int, int, int, int, bool]] = {
++    # BEGIN sm110 ll table
++    (1, 64, 4608, 16): (32, 256, 9, 4, 4, True),  # ctrl_down_1, 0.919x stock over M 8,16
++    (1, 4608, 64, 16): (32, 64, 1, 4, 3, False),  # ctrl_up_1, 0.963x stock over M 8,16
++    (1, 4608, 64, 32): (32, 64, 1, 2, 3, False),  # ctrl_up_1, 0.963x stock over M 32
++    (1, 32, 2304, 16): (32, 128, 9, 2, 5, True),  # sconv_taps, 0.956x stock over M 8,16
++    (1, 32, 2304, 32): (16, 128, 9, 4, 3, False),  # sconv_taps, 0.966x stock over M 32
++    (1, 2304, 3072, 16): (64, 64, 1, 2, 3, True),  # wo_ud, 0.948x stock over M 8,16
++    (1, 2304, 3072, 32): (32, 128, 1, 4, 2, True),  # wo_ud, 0.957x stock over M 32
++    # END sm110 ll table
++}
++# (n, k, k_start, v_start, mp) -> (bn, bk, num_warps, num_stages, pdl)
++_SM110_QKV: dict[tuple[int, int, int, int, int], tuple[int, int, int, int, bool]] = {
++    # BEGIN sm110 qkv table
++    # END sm110 qkv table
++}
++
++
++@functools.cache
++def _sm110() -> bool:
++    return current_platform.is_device_capability_family(110)
++
++
++@functools.cache
++def _sm110_table() -> bool:
++    return _sm110() and not os.environ.get("MJOLNIR_INKLING2_NO_LL110_TABLE")
++
++
++@functools.cache
++def _max_m() -> int:
++    m32 = _sm110() and bool(os.environ.get("MJOLNIR_INKLING2_LL110_M32"))
++    return 2 * _MP if m32 else MAX_M
+ 
+ 
+ @triton.jit
+@@ -170,13 +210,21 @@
+     k_per_split: int
+     num_warps: int
+     num_stages: int
++    pdl: bool = True
+ 
+ 
+ @functools.cache
+-def _config(nb: int, n: int, k: int) -> _Config:
++def _config(nb: int, n: int, k: int, mp: int = _MP) -> _Config:
+     """Split K into about one wave of programs when that gives at least 3
+     splits, preferring 16-column tiles; otherwise one 32-column tile over all
+     of K."""
++    tuned = _SM110_LL.get((nb, n, k, mp)) if _sm110_table() else None
++    if tuned is not None:
++        bn, bk, split, num_warps, num_stages, pdl = tuned
++        tiles_per_split = triton.cdiv(triton.cdiv(k, bk), split)
++        split = triton.cdiv(triton.cdiv(k, bk), tiles_per_split)
++        k_per_split = tiles_per_split * bk
++        return _Config(bn, bk, split, k_per_split, num_warps, num_stages, pdl)
+     num_sms = num_compute_units()
+     bk = min(128, max(16, triton.next_power_of_2(k)))
+     k_tiles = triton.cdiv(k, bk)
+@@ -201,18 +249,19 @@
+ ) -> None:
+     nb, m, k = x.shape
+     n = w.shape[1]
+-    assert 0 < m <= MAX_M and w.shape == (nb, n, k)
++    assert 0 < m <= _max_m() and w.shape == (nb, n, k)
+     assert x.stride(2) == w.stride(2) == 1
+     assert bias is None or (bias.shape == (n,) and bias.stride(0) == 1)
+     assert out.shape == (nb, m, n) and out.stride(2) == 1
+     assert max(nb * w.stride(0), nb * x.stride(0), nb * out.stride(0)) < 2**31
+-    cfg = _config(nb, n, k)
++    mp = _MP if m <= _MP else 2 * _MP
++    cfg = _config(nb, n, k, mp)
+     n_tiles = triton.cdiv(n, cfg.bn)
+     partials = counter = None
+     if cfg.split > 1:
+         assert nb * n_tiles <= _MAX_TILES
+         partials = torch.empty(
+-            (cfg.split, nb, _MP, n), dtype=torch.float32, device=x.device
++            (cfg.split, nb, mp, n), dtype=torch.float32, device=x.device
+         )
+         counter = _counter(current_stream().cuda_stream)
+     _ll_gemm_kernel[(n_tiles, nb, cfg.split)](
+@@ -235,10 +284,10 @@
+         BK=cfg.bk,
+         K_PER_SPLIT=cfg.k_per_split,
+         SPLIT=cfg.split,
+-        MP=_MP,
++        MP=mp,
+         num_warps=cfg.num_warps,
+         num_stages=cfg.num_stages,
+-        launch_pdl=True,
++        launch_pdl=cfg.pdl,
+     )
+ 
+ 
+@@ -249,7 +298,7 @@
+     return (
+         x_q.is_cuda
+         and x_q.ndim == 2
+-        and 0 < x_q.shape[0] <= MAX_M
++        and 0 < x_q.shape[0] <= _max_m()
+         and x_q.shape == x_k.shape == x_v.shape
+         and x_q.dtype == x_k.dtype == x_v.dtype == w.dtype == torch.bfloat16
+         and x_q.stride(1) == x_k.stride(1) == x_v.stride(1) == w.stride(1) == 1
+@@ -280,14 +329,16 @@
+     m, k = x_q.shape
+     n = w.shape[0]
+     s1, s2 = k_start, v_start
+-    bn = 32
+-    assert 0 < m <= MAX_M and w.shape == (n, k)
++    mp = _MP if m <= _MP else 2 * _MP
++    # About 1.6 waves of 32-column tiles at Inkling's 8608 columns; wider
++    # tiles or split-K measured no faster (SM12x; sm_110 may use the table).
++    tuned = _SM110_QKV.get((n, k, k_start, v_start, mp)) if _sm110_table() else None
++    bn, bk, num_warps, num_stages, pdl = tuned or (32, 128, 4, 4, True)
++    assert 0 < m <= _max_m() and w.shape == (n, k)
+     assert all(x.shape == (m, k) and x.stride(1) == 1 for x in xs)
+     assert w.stride(1) == 1 and s1 > 0 and s1 + bn <= s2 <= n  # one boundary per tile
+     assert max(n * w.stride(0), *(m * x.stride(0) for x in xs)) < 2**31
+     out = torch.empty((m, n), dtype=x_q.dtype, device=x_q.device)
+-    # About 1.6 waves of 32-column tiles at Inkling's 8608 columns; wider
+-    # tiles or split-K measured no faster.
+     _qkv_bmm_kernel[(triton.cdiv(n, bn),)](
+         x_q,
+         x_k,
+@@ -305,11 +356,11 @@
+         w.stride(0),
+         out.stride(0),
+         BN=bn,
+-        BK=128,
+-        MP=_MP,
+-        num_warps=4,
+-        num_stages=4,
+-        launch_pdl=True,
++        BK=bk,
++        MP=mp,
++        num_warps=num_warps,
++        num_stages=num_stages,
++        launch_pdl=pdl,
+     )
+     return out
+ 
+@@ -357,7 +408,7 @@
+         and x.dtype == weight.dtype == torch.bfloat16
+         and x.shape[-1] == weight.shape[-1]
+         and x.stride(-1) == weight.stride(-1) == 1
+-        and 0 < m <= MAX_M
++        and 0 < m <= _max_m()
+         and (
+             bias is None
+             or (

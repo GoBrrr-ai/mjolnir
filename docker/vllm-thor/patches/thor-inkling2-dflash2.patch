@@ -1,0 +1,160 @@
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -227,6 +227,13 @@ class DFlashGroupedConv(nn.Module):
+         return self._convolve(hidden_states, coefficients, 1)
+ 
+ 
++def _selector_softcap_mode(draft_config: dict) -> str:
++    mode = draft_config.get("selector_softcap_mode", "before_correction")
++    if mode not in ("before_correction", "after_correction"):
++        raise ValueError(f"Unknown DFlash2 selector_softcap_mode: {mode!r}")
++    return mode
++
++
+ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
+     def __init__(
+         self,
+@@ -472,6 +479,9 @@ class CandidateSelector(nn.Module):
+     ) -> None:
+         super().__init__()
+         self.top_k = top_k
++        # selector_softcap_mode="after_correction": soft-cap unary + edges
++        # (set by DFlash2Qwen3Model); None caps the unary logits only.
++        self.post_softcap: float | None = None
+         self.predecessor_codebook = nn.Parameter(
+             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
+         )
+@@ -496,7 +506,7 @@ class CandidateSelector(nn.Module):
+         anchor_token_ids: torch.Tensor,
+     ) -> torch.Tensor:
+         hidden = self.hidden_projection(hidden_states)
+-        return _score_edges(
++        scores = _score_edges(
+             self.predecessor_codebook,
+             self.successor_codebook,
+             candidate_ids,
+@@ -505,6 +515,10 @@ class CandidateSelector(nn.Module):
+             anchor_token_ids,
+             self.top_k,
+         )
++        if self.post_softcap is not None:
++            cap = self.post_softcap
++            scores = torch.tanh(scores / cap) * cap
++        return scores
+ 
+ 
+ class DFlash2Qwen3Model(DFlashQwen3Model):
+@@ -536,9 +550,19 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
+                 params_dtype=vllm_config.model_config.dtype,
+                 prefix=maybe_prefix(prefix, "candidate_selector"),
+             )
++        self.selector_softcap_mode = _selector_softcap_mode(draft_config)
++        softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
++        if self.selector_softcap_mode == "after_correction" and softcap > 0:
++            self.candidate_selector.post_softcap = softcap
++        # The target's input-embedding norm, for targets whose input embedding
++        # is norm(embed_tokens(ids)) (Inkling2); set by attach_target().
++        self.target_embed_norm: nn.Module | None = None
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+-        return super().embed_input_ids(input_ids) * self.input_embedding_scale
++        embeds = super().embed_input_ids(input_ids)
++        if self.target_embed_norm is not None:
++            embeds = self.target_embed_norm(embeds)
++        return embeds * self.input_embedding_scale
+ 
+ 
+ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+@@ -551,6 +575,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+         super().__init__(vllm_config=vllm_config, prefix=prefix)
+         draft_config = self.config.dflash_config
+         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
++        if _selector_softcap_mode(draft_config) == "after_correction":
++            # The selector soft-caps unary + edge scores; unary stays raw.
++            softcap = 0.0
+         # Candidates index the selector codebooks, which have the draft's
+         # vocabulary; the target's vocabulary can be larger.
+         self.candidate_logits_processor = LogitsProcessor(
+@@ -559,6 +586,22 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+             soft_cap=softcap if softcap > 0 else None,
+         )
+ 
++    def attach_target(self, target_model: nn.Module) -> None:
++        """Embed draft inputs the way the target embeds its own: Inkling2
++        normalizes its token embeddings (embed_norm), and its DFlash2 draft is
++        trained on those normalized embeddings."""
++        language_model = (
++            target_model.get_language_model()
++            if hasattr(target_model, "get_language_model")
++            else target_model
++        )
++        inner = getattr(language_model, "model", language_model)
++        embed_norm = getattr(inner, "embed_norm", None)
++        if type(language_model).__name__.startswith("Inkling2") and isinstance(
++            embed_norm, nn.Module
++        ):
++            self.model.target_embed_norm = embed_norm
++
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -4,6 +4,7 @@
+ from typing import Any
+ 
+ import torch
++import torch.nn as nn
+ 
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+@@ -205,6 +206,15 @@ class DFlash2Speculator(DFlashSpeculator):
+             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+         )
+ 
++    def load_draft_model(
++        self, target_model: nn.Module, target_attn_layer_names: set[str]
++    ) -> nn.Module:
++        model = super().load_draft_model(target_model, target_attn_layer_names)
++        attach_target = getattr(model, "attach_target", None)
++        if callable(attach_target):
++            attach_target(target_model)
++        return model
++
+     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+         # fp32 so the walk and the rejection that checks it read the same
+         # distribution; -inf because the cache kernel writes only the K
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py
+@@ -74,6 +74,15 @@ def reserve_aux_intermediate_tensor_slots(model: nn.Module) -> None:
+     model.make_empty_intermediate_tensors = make_empty_with_aux
+ 
+ 
++def _is_inkling2_target(spec_config: SpeculativeConfig) -> bool:
++    """Inkling2 drafters (its DSpark and the Inkling DFlash2 drafter) name the
++    target's layer *visits* as-is: id i is the input of visit i, and the last
++    id (num_layer_visits) is the post-final-norm state. No +1 shift."""
++    target = getattr(spec_config, "target_model_config", None)
++    model_type = getattr(getattr(target, "hf_config", None), "model_type", "")
++    return isinstance(model_type, str) and model_type.startswith("inkling2")
++
++
+ def get_eagle3_aux_layers_from_config(
+     spec_config: SpeculativeConfig,
+ ) -> tuple[int, ...] | None:
+@@ -84,8 +93,10 @@ def get_eagle3_aux_layers_from_config(
+     if not layer_ids:
+         dflash_config = getattr(hf_config, "dflash_config", None)
+         if dflash_config and isinstance(dflash_config, dict):
+-            # Add 1 to convert DFlash's aux layer id semantics
+-            layer_ids = [i + 1 for i in (dflash_config.get("target_layer_ids") or [])]
++            layer_ids = list(dflash_config.get("target_layer_ids") or [])
++            if not _is_inkling2_target(spec_config):
++                # Add 1 to convert DFlash's aux layer id semantics
++                layer_ids = [i + 1 for i in layer_ids]
+     if not layer_ids:
+         dspark_layer_ids = getattr(hf_config, "dspark_target_layer_ids", None)
+         if dspark_layer_ids:

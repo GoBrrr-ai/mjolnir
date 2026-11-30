@@ -2,7 +2,7 @@ diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backen
 index 9b556c9a0..685b95d32 100755
 --- a/vllm/v1/attention/backends/flashinfer.py
 +++ b/vllm/v1/attention/backends/flashinfer.py
-@@ -1134,6 +1134,29 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+@@ -1134,6 +1134,36 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
          self.paged_kv_last_page_len = CpuGpuBuffer(
              max_num_reqs, dtype=torch.int32, device=self.device, pin_memory=False
          )
@@ -16,12 +16,19 @@ index 9b556c9a0..685b95d32 100755
 +        # decode case. OR-ed with the upstream trtllm-gen fused-draft grant
 +        # (their path needs no per-step plan update; the isinstance guard in
 +        # update_draft_decode_metadata keeps the two paths disjoint).
++        # Not with a non-causal drafter (DFlash/DFlash2/DSpark on FlashInfer):
++        # its block draft runs through the FI *prefill* wrapper
++        # (thor-dspark-draft-fi-noncausal-cudagraph.patch), whose plan this
++        # update never touches - a FULL replay would read the capture-time plan
++        # (Inkling DFlash2 at c2: 0.008 acceptance) - so the speculator must
++        # rebuild the draft metadata before every replay.
 +        self.supports_draft_decode_metadata_update = (
 +            self.supports_draft_decode_metadata_update
 +            or (
 +                self.enable_cuda_graph
 +                and self.dcp_world_size == 1
 +                and not self.use_trtllm_decode_attention
++                and not vllm_config.attention_config.use_non_causal
 +            )
 +        )
 +        # Persistent live references to the draft decode's advancing GPU

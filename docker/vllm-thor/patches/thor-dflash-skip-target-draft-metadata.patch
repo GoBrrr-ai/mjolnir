@@ -1,0 +1,46 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -206,6 +206,26 @@
+ logger = init_logger(__name__)
+ 
+ 
++def _mjolnir_skip_target_draft_metadata(speculator) -> bool:
++    """MJOLNIR_SKIP_TARGET_DRAFT_METADATA=1: give the draft layers of a
++    DFlash-family speculator (DFlash, DFlash2, DSpark, XPress, DSpine) no
++    metadata builders in the *target* model runner. Those speculators never
++    read the target step's metadata for their layers. Off by default."""
++    import os
++
++    if os.environ.get("MJOLNIR_SKIP_TARGET_DRAFT_METADATA", "0") != "1":
++        return False
++    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
++
++    skip = isinstance(speculator, DFlashSpeculator)
++    logger.info(
++        "MJOLNIR_SKIP_TARGET_DRAFT_METADATA: %s draft layers %s",
++        "skipping target-step metadata for" if skip else "not a DFlash drafter; keeping",
++        sorted(speculator.draft_attn_layer_names),
++    )
++    return skip
++
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
+@@ -743,6 +763,16 @@
+             draft_attn_layer_names = self.speculator.draft_attn_layer_names
+             if self.speculator.speculative_config.prefill_context_kv_only:
+                 no_attn_metadata_layer_names = draft_attn_layer_names
++            elif _mjolnir_skip_target_draft_metadata(self.speculator):
++                # THOR_DFLASH_SKIP_TARGET_DRAFT_METADATA: a DFlash-family
++                # drafter builds its own attention metadata (propose ->
++                # _build_uniform_attn_metadata, on its own builders) and stores
++                # its context K/V through explicit slot mappings, so the
++                # metadata the target step builds for the draft layers is never
++                # read. Skipping it drops one FlashInfer build per step (a
++                # blocking seq_lens.cpu(), the page-index copy and a decode
++                # plan) from the host path between the draft and verify graphs.
++                no_attn_metadata_layer_names = draft_attn_layer_names
+         # Metadata builders select attention kernels that need JIT warmup.
+         with self.jit_warmup_registry.activate():
+             (

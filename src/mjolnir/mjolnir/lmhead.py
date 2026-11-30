@@ -96,6 +96,7 @@ def wanted() -> bool:
         or os.environ.get(ENV_DRAFT_VOCAB, "").strip()
         or os.environ.get(ENV_MTP_LAYER, "").strip()
         or os.environ.get(ENV_MTP_FP8, "").strip()
+        or os.environ.get("MJOLNIR_DFLASH2_CANDIDATE_HEAD", "").strip()
     )
 
 
@@ -331,6 +332,39 @@ def _patch_dspark_fp8_head() -> None:
     _log.info("Mjolnir lm_head fp8: Inkling2 drafter + head projection patched for the fp8 head")
 
 
+def _patch_logits_processor_fp8_head() -> None:
+    """The same head_dtype fix for vLLM's base ``LogitsProcessor``.
+
+    A drafter that shares the target's head and asks for logits in another
+    dtype goes through ``LogitsProcessor._apply_head``'s non-native branch,
+    which casts ``.weight`` and refuses any custom quant method. DFlash2 is
+    one: its candidate pass (``get_top_k_tokens``) runs ``head_dtype=fp32``,
+    so with the fp8 head the engine died at startup ("A head_dtype different
+    from the model dtype is only supported for an unquantized lm_head"). Self-
+    gating like the Inkling2 override: only a swapped head (fp8, bf16 freed)
+    takes the fp8 GEMM, cast to the head dtype; every other head is untouched."""
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    if getattr(LogitsProcessor, "_mjolnir_fp8_head", False):
+        return
+    orig_apply_head = LogitsProcessor._apply_head
+
+    def _apply_head(self, lm_head, hidden_states, embedding_bias):
+        if not (getattr(lm_head, "_mjolnir_fp8", False) and lm_head.weight.numel() == 0):
+            return orig_apply_head(self, lm_head, hidden_states, embedding_bias)
+        qm = lm_head.quant_method
+        out = fp8_linear(hidden_states, qm.w8, qm.scale)
+        if self.head_dtype is not None and self.head_dtype != out.dtype:
+            out = out.to(self.head_dtype)
+        if embedding_bias is not None:
+            out = out + embedding_bias.to(out.dtype)
+        return out
+
+    LogitsProcessor._apply_head = _apply_head
+    LogitsProcessor._mjolnir_fp8_head = True
+    _log.info("Mjolnir lm_head fp8: LogitsProcessor head projection patched for the fp8 head")
+
+
 def install_fp8_head(lm_head, model=None) -> bool:
     if getattr(lm_head, "_mjolnir_fp8", False):
         return True
@@ -377,6 +411,7 @@ def install_fp8_head(lm_head, model=None) -> bool:
         freed,
     )
     _patch_dspark_fp8_head()
+    _patch_logits_processor_fp8_head()
     return True
 
 
@@ -993,6 +1028,13 @@ def after_load(runner) -> None:
             _log.warning("Mjolnir draft vocab: not installed (%r)", e)
     elif vocab_path:
         _log.warning("Mjolnir draft vocab: %s set but this config has no drafter", ENV_DRAFT_VOCAB)
+    if os.environ.get("MJOLNIR_DFLASH2_CANDIDATE_HEAD", "").strip():  # before fp8 may free the bf16 head
+        try:
+            from .dflash2_head import install as install_candidate_head
+
+            install_candidate_head(draft)
+        except Exception as e:  # noqa: BLE001 - an experiment never breaks serving
+            _log.warning("Mjolnir dflash2 candidates: not installed (%r)", e)
     if os.environ.get(ENV_LM_HEAD, "").strip().lower() == "fp8":
         for model in (target, draft):
             if model is None:

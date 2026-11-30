@@ -1,0 +1,485 @@
+--- a/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
++++ b/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
+@@ -41,6 +41,26 @@
+     # BEGIN sm110 qkv table
+     # END sm110 qkv table
+ }
++# [thor] thor-inkling2-fp8dense: the same table for e4m3 weights with fp32
++# row scales (MJOLNIR_INKLING2_FP8_DENSE, ops/fp8_dense.py; its q/k/v runs as
++# three launches of this kernel), from sweep_fp8.py (work/item5). A missing
++# shape keeps the stock constants; entries keep stock PDL (launch_pdl=True).
++# Read whatever MJOLNIR_INKLING2_NO_LL110_TABLE says; its own escape is
++# MJOLNIR_INKLING2_NO_FP8_TABLE (stock constants for every fp8 launch).
++_SM110_LL8: dict[tuple[int, int, int, int], tuple[int, int, int, int, int, bool]] = {
++    # BEGIN sm110 ll8 table
++    (1, 64, 4608, 32): (16, 64, 15, 4, 4, True),  # ctrl_down_1, 0.940x stock over M 32
++    (3, 64, 4608, 32): (32, 128, 6, 2, 3, True),  # ctrl_down_3, 0.727x stock over M 32
++    (3, 4608, 64, 16): (64, 64, 1, 2, 2, True),  # ctrl_up_3, 0.935x stock over M 8,16
++    (3, 4608, 64, 32): (64, 64, 1, 4, 2, True),  # ctrl_up_3, 0.930x stock over M 32
++    (1, 1024, 2304, 32): (64, 128, 2, 4, 3, True),  # qkv8_kv, 0.824x stock over M 32
++    (1, 6552, 2304, 32): (64, 128, 3, 4, 3, True),  # qkv8_q, 0.883x stock over M 32
++    (1, 8600, 2304, 32): (64, 128, 3, 4, 4, True),  # qkvr_local, 0.894x stock over M 32
++    (1, 2304, 3072, 32): (64, 128, 1, 4, 4, True),  # wo_ud, 0.810x stock over M 32
++    # END sm110 ll8 table
++}
++# Rows the fp8-weight paths serve on these kernels (cuBLAS has no W8A16).
++FP8_MAX_M = 2 * _MP
+ 
+ 
+ @functools.cache
+@@ -54,6 +74,11 @@
+ 
+ 
+ @functools.cache
++def _sm110_fp8_table() -> bool:
++    return _sm110() and not os.environ.get("MJOLNIR_INKLING2_NO_FP8_TABLE")
++
++
++@functools.cache
+ def _max_m() -> int:
+     m32 = _sm110() and bool(os.environ.get("MJOLNIR_INKLING2_LL110_M32"))
+     return 2 * _MP if m32 else MAX_M
+@@ -64,6 +89,7 @@
+     X,
+     W,
+     Bias,
++    WS,
+     Y,
+     P,
+     C,
+@@ -76,6 +102,7 @@
+     SWN,
+     SYB,
+     SYM,
++    SWSB,
+     BN: tl.constexpr,
+     BK: tl.constexpr,
+     K_PER_SPLIT: tl.constexpr,
+@@ -98,9 +125,10 @@
+     acc = tl.zeros((MP, BN), tl.float32)
+     for _ in range(0, tl.minimum(K - s * K_PER_SPLIT, K_PER_SPLIT), BK):
+         # Issuing W's copies before X's measured faster.
+-        w = tl.load(w_ptrs, (cols[None, :] < N) & (ks[:, None] < K), other=0)
++        w = tl.load(w_ptrs, (cols[None, :] < N) & (ks[:, None] < K), other=0.0)
+         x = tl.load(x_ptrs, (rows[:, None] < M) & (ks[None, :] < K), other=0)
+-        acc += tl.dot(x, w)
++        # e4m3 weights (WS given) widen to the activation dtype in registers.
++        acc += tl.dot(x, w.to(X.dtype.element_ty))
+         x_ptrs += BK
+         w_ptrs += BK
+         ks += BK
+@@ -124,6 +152,8 @@
+                 )
+             tl.atomic_xchg(C + tile, 0, sem="relaxed", scope="gpu")
+     if is_last:
++        if WS is not None:
++            acc *= tl.load(WS + (b * SWSB + cols), cols < N, other=0)[None, :]
+         if Bias is not None:
+             acc += tl.load(Bias + cols, cols < N, other=0).to(tl.float32)[None, :]
+         tl.store(
+@@ -214,11 +244,14 @@
+ 
+ 
+ @functools.cache
+-def _config(nb: int, n: int, k: int, mp: int = _MP) -> _Config:
++def _config(nb: int, n: int, k: int, mp: int = _MP, fp8: bool = False) -> _Config:
+     """Split K into about one wave of programs when that gives at least 3
+     splits, preferring 16-column tiles; otherwise one 32-column tile over all
+     of K."""
+-    tuned = _SM110_LL.get((nb, n, k, mp)) if _sm110_table() else None
++    if fp8:  # its own table and escape, independent of the bf16 one
++        tuned = _SM110_LL8.get((nb, n, k, mp)) if _sm110_fp8_table() else None
++    else:
++        tuned = _SM110_LL.get((nb, n, k, mp)) if _sm110_table() else None
+     if tuned is not None:
+         bn, bk, split, num_warps, num_stages, pdl = tuned
+         tiles_per_split = triton.cdiv(triton.cdiv(k, bk), split)
+@@ -245,17 +278,28 @@
+ 
+ 
+ def _ll_gemm(
+-    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor
++    x: torch.Tensor,
++    w: torch.Tensor,
++    bias: torch.Tensor | None,
++    out: torch.Tensor,
++    scale: torch.Tensor | None = None,
+ ) -> None:
+     nb, m, k = x.shape
+     n = w.shape[1]
+-    assert 0 < m <= _max_m() and w.shape == (nb, n, k)
++    fp8 = scale is not None
++    assert 0 < m <= (FP8_MAX_M if fp8 else _max_m()) and w.shape == (nb, n, k)
++    assert not fp8 or (
++        w.dtype == torch.float8_e4m3fn
++        and scale.shape == (nb, n)
++        and scale.dtype == torch.float32
++        and scale.stride(1) == 1
++    )
+     assert x.stride(2) == w.stride(2) == 1
+     assert bias is None or (bias.shape == (n,) and bias.stride(0) == 1)
+     assert out.shape == (nb, m, n) and out.stride(2) == 1
+     assert max(nb * w.stride(0), nb * x.stride(0), nb * out.stride(0)) < 2**31
+     mp = _MP if m <= _MP else 2 * _MP
+-    cfg = _config(nb, n, k, mp)
++    cfg = _config(nb, n, k, mp, fp8)
+     n_tiles = triton.cdiv(n, cfg.bn)
+     partials = counter = None
+     if cfg.split > 1:
+@@ -268,6 +312,7 @@
+         x,
+         w,
+         bias,
++        scale,
+         out,
+         partials,
+         counter,
+@@ -280,6 +325,7 @@
+         w.stride(1),
+         out.stride(0),
+         out.stride(1),
++        scale.stride(0) if fp8 else 0,
+         BN=cfg.bn,
+         BK=cfg.bk,
+         K_PER_SPLIT=cfg.k_per_split,
+@@ -371,23 +417,27 @@
+     bias: torch.Tensor | None = None,
+     out_dtype: torch.dtype | None = None,
+     out: torch.Tensor | None = None,
++    scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Low-latency `x @ weight.T` (+ `bias` `[N]`) for at most `MAX_M` rows,
+     with fp32 accumulation, into `out` if given. `weight` `[N, K]` takes `x`
+     `[..., K]` -> `[..., N]`; `weight` `[B, N, K]` takes `x` `[B, M, K]` ->
+-    `[B, M, N]`."""
++    `[B, M, N]`. With `scale` (fp32 `[N]` / `[B, N]`), `weight` is e4m3 and
++    each output column is scaled by its row's scale (W8A16)."""
+     n = weight.shape[-2]
+     if weight.ndim == 3:
+         if out is None:
+             out = x.new_empty((*x.shape[:2], n), dtype=out_dtype or x.dtype)
+-        _ll_gemm(x, weight, bias, out)
++        _ll_gemm(x, weight, bias, out, scale)
+         return out
+     lead = x.shape[:-1]
+     x2 = x.reshape(-1, x.shape[-1])
+     if out is None:
+         out = x.new_empty((x2.shape[0], n), dtype=out_dtype or x.dtype)
+     if x2.shape[0]:
+-        _ll_gemm(x2[None], weight[None], bias, out[None])
++        _ll_gemm(
++            x2[None], weight[None], bias, out[None], None if scale is None else scale[None]
++        )
+     return out.view(*lead, n)
+ 
+ 
+--- a/vllm/models/inkling2/nvidia/attention.py
++++ b/vllm/models/inkling2/nvidia/attention.py
+@@ -52,7 +52,7 @@
+ 
+ from ..configs import Inkling2ModelConfig
+ from .lora import add_linear_lora
+-from .ops import use_sm100_kernels
++from .ops import fp8_dense, use_sm100_kernels
+ from .ops.attention import (
+     _INKLING2_FA4_REL_ATTENTION_KERNEL,
+     gate_sink,
+@@ -340,6 +340,37 @@
+ 
+     def process_weights_after_loading(self) -> None:
+         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
++        # [thor] thor-inkling2-fp8dense: e4m3 qkvr / wo_ud / dynamic taps.
++        if fp8_dense.enabled() and not fp8_dense.lora_active():
++            fp8_dense.convert(self, "qkvr_weight", self.qkvr, self.qkvr.weight)
++            fp8_dense.convert(self, "wo_ud_weight", self.wo_ud, self.wo_ud.weight)
++            for conv in (self.k_sconv, self.v_sconv):
++                # K >= 2560 takes the reference K-group path: keep it bf16.
++                if conv.dynamic and conv.weight_proj.shape[1] < 2560:
++                    fp8_dense.convert(conv, "weight_proj", None, conv.weight_proj)
++
++    def _fp8(self, name: str) -> "fp8_dense.Fp8Weight | None":
++        q = getattr(self, f"{name}_fp8", None)
++        return None if q is None else fp8_dense.Fp8Weight(q, getattr(self, f"{name}_fp8_scale"))
++
++    def _project_fp8(
++        self,
++        x_q: torch.Tensor,
++        x_k: torch.Tensor,
++        x_v: torch.Tensor,
++        w8: "fp8_dense.Fp8Weight",
++    ) -> list[torch.Tensor]:
++        if x_k is x_q and x_v is x_q:
++            return list(fp8_dense.linear(x_q, w8).split(self.split_sizes, dim=-1)[:6])
++        q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
++        k_end = q_side + kv_size
++        if fp8_dense.use_qkv_bmm(x_q, x_k, x_v):
++            projected = fp8_dense.qkv(x_q, x_k, x_v, w8, q_side, k_end)
++            return list(projected.split(self.split_sizes, dim=-1)[:6])
++        projected = fp8_dense.linear(x_q, w8[: sum(self.q_side_splits)])
++        k = fp8_dense.linear(x_k, w8[q_side:k_end])
++        v = fp8_dense.linear(x_v, w8[k_end : k_end + kv_size])
++        return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
+ 
+     def get_attn_backend(self) -> type[AttentionBackend]:
+         return Inkling2AttentionBackend
+@@ -364,6 +395,9 @@
+     ) -> list[torch.Tensor]:
+         # ``linear`` on the weight bypasses the layer (and a LoRA wrapper's
+         # forward), so the LoRA deltas are added here (no-op without LoRA).
++        w8 = self._fp8("qkvr_weight")
++        if w8 is not None:
++            return self._project_fp8(x_q, x_k, x_v, w8)
+         weight = self.qkvr.weight
+         if x_k is x_q and x_v is x_q:
+             projected = linear(x_q, weight)
+@@ -434,6 +468,9 @@
+             output,
+             pass_idx,
+         )
++        w8 = self._fp8("wo_ud_weight")
++        if w8 is not None:
++            return fp8_dense.linear(output, w8, out=out)
+         out = linear(output, self.wo_ud.weight, out)
+         add_linear_lora(self.wo_ud, out, output)
+         return out
+--- a/vllm/models/inkling2/nvidia/loop.py
++++ b/vllm/models/inkling2/nvidia/loop.py
+@@ -26,6 +26,7 @@
+     Inkling2ForConditionalGeneration,
+     Inkling2Model,
+ )
++from .ops import fp8_dense
+ from .ops.attn_res import attn_res
+ from .ops.linear import linear_k_groups
+ from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
+@@ -109,6 +110,20 @@
+             down, gain_forget = self.controller_down, self.controller_gain_forget
+             assert controller.down_weight.data_ptr() == down[i].data_ptr()
+             assert controller.gain_weight.data_ptr() == gain_forget[i].data_ptr()
++        # [thor] thor-inkling2-fp8dense: e4m3 stacked controller weights. Only
++        # `blend` reads them (the per-stream `forward` is the reference), so
++        # the controllers' bf16 views are dropped with the stacks.
++        names = ("controller_down", "controller_gain_forget")
++        if (
++            fp8_dense.enabled()
++            and not fp8_dense.lora_active()
++            and all(fp8_dense.plain_bf16(getattr(self, n)) for n in names)
++        ):
++            for name in names:
++                fp8_dense.convert(self, name, None, getattr(self, name))
++            for controller in self.controllers.values():
++                for p in controller.parameters():
++                    p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+ 
+     def blend(
+         self,
+@@ -122,6 +137,15 @@
+         broadcast over streams) and `message`, each output RMS-normalized
+         with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
+         pair = pair_rms_norm(dest, message)
++        down8 = getattr(self, "controller_down_fp8", None)
++        if down8 is not None:  # [thor] thor-inkling2-fp8dense
++            down = fp8_dense.Fp8Weight(down8, self.controller_down_fp8_scale)[streams]
++            up = fp8_dense.Fp8Weight(
++                self.controller_gain_forget_fp8, self.controller_gain_forget_fp8_scale
++            )[streams]
++            hidden = fp8_dense.linear(pair, down)
++            gain_forget = fp8_dense.linear(hidden, up, out_dtype=torch.float32)
++            return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
+         down = self.controller_down[streams]
+         up = self.controller_gain_forget[streams]
+         if use_sm12x_bf16_ll_gemm(pair, down):
+--- a/vllm/models/inkling2/nvidia/sconv.py
++++ b/vllm/models/inkling2/nvidia/sconv.py
+@@ -22,6 +22,7 @@
+ )
+ 
+ from .ops.allreduce import Inkling2AllReduceWorkspace, all_reduce_conv_mix
++from .ops import fp8_dense
+ from .ops.conv_mix import conv_mix as fused_conv_mix
+ from .ops.linear import linear_k_groups
+ from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
+@@ -98,6 +99,9 @@
+         """Per-token tap deltas `(T, num_heads * W)` projected from `x`."""
+         if not self.dynamic:
+             return None
++        w8 = getattr(self, "weight_proj_fp8", None)
++        if w8 is not None:  # [thor] thor-inkling2-fp8dense
++            return fp8_dense.linear(x, fp8_dense.Fp8Weight(w8, self.weight_proj_fp8_scale))
+         # Same dispatch as the reference ``linear``: fp32 1024-wide K groups.
+         if self.weight_proj.shape[1] >= 2560 and self.weight_proj.shape[0] not in (
+             1,
+--- /dev/null
++++ b/vllm/models/inkling2/nvidia/ops/fp8_dense.py
+@@ -0,0 +1,171 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""[thor] thor-inkling2-fp8dense: opt-in FP8 weights for Inkling 2's dense
++BF16 projections (MJOLNIR_INKLING2_FP8_DENSE=1).
++
++W8A16: each in-scope weight `[..., N, K]` becomes e4m3 plus one fp32 scale per
++output row (row amax / 448), quantized once after loading; the BF16 copy is
++freed. Up to `FP8_MAX_M` rows (decode, the verify widths) run the low-M
++Triton kernels with the dequant in registers and fp32 accumulation; more rows
++(prefill) dequantize the weight to BF16 and use cuBLAS.
++
++In scope: attention `qkvr` / `wo_ud`, the dynamic short-conv tap projections
++and the loop message controllers. Out of scope: experts, router, embeddings,
++lm_head, fp32 parameters and the drafter. A module whose weight is not a plain
++BF16 tensor of an unquantized layer, or a model with LoRA, keeps BF16.
++"""
++
++import os
++
++import torch
++from torch import nn
++
++from vllm.logger import init_logger
++
++from .ll_gemm_sm120 import FP8_MAX_M, sm12x_bf16_ll_gemm
++
++logger = init_logger(__name__)
++
++ENV = "MJOLNIR_INKLING2_FP8_DENSE"
++FP8_MAX = 448.0
++_ROW_CHUNK = 4096  # rows per quantize step (bounds the fp32 temporaries)
++
++
++def enabled() -> bool:
++    return bool(os.environ.get(ENV, "").strip()) and os.environ.get(ENV) != "0"
++
++
++class Fp8Weight:
++    """An e4m3 weight `[..., N, K]` and its fp32 row scales `[..., N]`."""
++
++    __slots__ = ("q", "scale")
++
++    def __init__(self, q: torch.Tensor, scale: torch.Tensor) -> None:
++        self.q, self.scale = q, scale
++
++    @property
++    def shape(self) -> torch.Size:
++        return self.q.shape
++
++    def __getitem__(self, idx) -> "Fp8Weight":
++        """Row slice `[a:b]` (2D) or stream slice (3D, dim 0)."""
++        return Fp8Weight(self.q[idx], self.scale[idx])
++
++    def dequant(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
++        """The weight in `dtype` (two elementwise passes, no fp32 copy: the
++        prefill path's transient)."""
++        return self.q.to(dtype).mul_(self.scale[..., None].to(dtype))
++
++
++def quantize_rows(w: torch.Tensor) -> Fp8Weight:
++    """bf16 `[..., N, K]` -> e4m3 + fp32 row scales, in row chunks."""
++    flat = w.reshape(-1, w.shape[-1])
++    q = torch.empty(flat.shape, dtype=torch.float8_e4m3fn, device=w.device)
++    scale = torch.empty(flat.shape[0], dtype=torch.float32, device=w.device)
++    for r0 in range(0, flat.shape[0], _ROW_CHUNK):
++        w32 = flat[r0 : r0 + _ROW_CHUNK].float()
++        sc = (w32.abs().amax(dim=1) / FP8_MAX).clamp_min(1e-12)
++        q[r0 : r0 + _ROW_CHUNK] = (
++            w32.div_(sc[:, None]).clamp_(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
++        )
++        scale[r0 : r0 + _ROW_CHUNK] = sc
++        del w32
++    return Fp8Weight(q.view(w.shape), scale.view(w.shape[:-1]))
++
++
++def linear(
++    x: torch.Tensor,
++    w: Fp8Weight,
++    out_dtype: torch.dtype | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """`x @ dequant(w).T`: `w` `[N, K]` takes `x` `[..., K]`; `w` `[B, N, K]`
++    takes `x` `[B, M, K]`. Into `out` if given."""
++    m = x.shape[-2] if w.q.ndim == 3 else x.numel() // max(x.shape[-1], 1)
++    if x.is_cuda and 0 < m <= FP8_MAX_M and x.stride(-1) == 1:
++        return sm12x_bf16_ll_gemm(x, w.q, out_dtype=out_dtype, out=out, scale=w.scale)
++    wd = w.dequant(x.dtype)
++    if w.q.ndim == 3:
++        if out_dtype is None or out_dtype == x.dtype:
++            y = torch.bmm(x, wd.transpose(1, 2))
++        else:
++            y = torch.bmm(x, wd.transpose(1, 2), out_dtype=out_dtype)
++    elif out_dtype is not None and out_dtype != x.dtype:
++        y = torch.mm(x.reshape(-1, x.shape[-1]), wd.t(), out_dtype=out_dtype)
++        y = y.view(*x.shape[:-1], -1)
++    else:
++        y = nn.functional.linear(x, wd)
++    if out is not None:
++        out.copy_(y.view(out.shape))
++        return out
++    return y
++
++
++def use_qkv_bmm(x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor) -> bool:
++    return (
++        x_q.is_cuda
++        and x_q.ndim == 2
++        and 0 < x_q.shape[0] <= FP8_MAX_M
++        and x_q.shape == x_k.shape == x_v.shape
++        and x_q.dtype == x_k.dtype == x_v.dtype == torch.bfloat16
++        and x_q.stride(1) == x_k.stride(1) == x_v.stride(1) == 1
++    )
++
++
++def qkv(x_q, x_k, x_v, w: Fp8Weight, k_start: int, v_start: int) -> torch.Tensor:
++    """`qkv_bmm`'s contract (columns `[0, k_start)` from `x_q`, then `x_k`,
++    then `x_v`) as three fp8 ll_gemm launches into one output: the fused
++    two-dot kernel is compute-bound once the weight bytes halve."""
++    m, n = x_q.shape[0], w.shape[0]
++    out = x_q.new_empty((m, n))
++    for x, a, b in ((x_q, 0, k_start), (x_k, k_start, v_start), (x_v, v_start, n)):
++        sm12x_bf16_ll_gemm(x, w.q[a:b], out=out[:, a:b], scale=w.scale[a:b])
++    return out
++
++
++def plain_bf16(t: torch.Tensor | None) -> bool:
++    return (
++        isinstance(t, torch.Tensor)
++        and t.dtype == torch.bfloat16
++        and t.is_cuda
++        and t.numel() > 0
++        and t.is_contiguous()
++    )
++
++
++def _unquantized(layer: nn.Module) -> bool:
++    qm = getattr(layer, "quant_method", None)
++    return qm is None or type(qm).__name__ == "UnquantizedLinearMethod"
++
++
++def _free(t: torch.Tensor) -> None:
++    """Drop a weight's storage in place (the Parameter object stays)."""
++    t.data = torch.empty(0, dtype=t.dtype, device=t.device)
++
++
++def convert(owner: nn.Module, name: str, layer: nn.Module | None, weight) -> Fp8Weight | None:
++    """Quantize `weight` (of `layer`, if it is a linear layer) for `owner`'s
++    attribute `name`: registers `<name>_fp8` / `<name>_fp8_scale` buffers and
++    frees the BF16 storage. None (BF16 kept, logged) if out of reach."""
++    if layer is not None and not _unquantized(layer):
++        logger.info("%s: %s is quantized (%s); FP8 dense skips it", ENV, name,
++                    type(layer.quant_method).__name__)
++        return None
++    if not plain_bf16(weight):
++        logger.info("%s: %s is not a plain bf16 weight; FP8 dense skips it", ENV, name)
++        return None
++    w8 = quantize_rows(weight.data)
++    owner.register_buffer(f"{name}_fp8", w8.q, persistent=False)
++    owner.register_buffer(f"{name}_fp8_scale", w8.scale, persistent=False)
++    _free(weight)
++    torch.cuda.empty_cache()  # the bf16 pages go back before the KV-cache profile
++    return w8
++
++
++def lora_active() -> bool:
++    try:
++        from vllm.config import get_current_vllm_config
++
++        return get_current_vllm_config().lora_config is not None
++    except Exception:  # noqa: BLE001 - no config in scope: assume none
++        return False
