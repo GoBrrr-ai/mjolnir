@@ -28,7 +28,7 @@ diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runne
              if self.pcp_manager is not None:
                  self.pcp_manager.sync_drafts(
                      draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
-@@ -2679,3 +2685,102 @@ def sort_batch_req_ids(
+@@ -2679,3 +2685,103 @@ def sort_batch_req_ids(
          num,
      )
      return sorted(num_tokens_per_req, key=key)
@@ -49,8 +49,6 @@ diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runne
 +_AVW_TH0 = float(_avw_os.environ.get("MJOLNIR_ADAPTIVE_VERIFY_THETA0", "0.3"))
 +_AVW_TH1 = float(_avw_os.environ.get("MJOLNIR_ADAPTIVE_VERIFY_THETA1", "0.1"))
 +_AVW_S = {"init": False, "on": False, "id": None, "active": False}
-+if _AVW:
-+    assert envs.VLLM_MOE_SKIP_PADDING, "MJOLNIR_ADAPTIVE_VERIFY needs VLLM_MOE_SKIP_PADDING (dead rows are padding)"
 +
 +
 +def _avw_init(runner):
@@ -58,6 +56,9 @@ diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runne
 +    if st["init"]:
 +        return st["on"]
 +    st["init"] = True
++    if not getattr(envs, "VLLM_MOE_SKIP_PADDING", False):
++        logger.warning("MJOLNIR_ADAPTIVE_VERIFY: needs VLLM_MOE_SKIP_PADDING (dead rows are padding); left off")
++        return False
 +    spec = getattr(runner, "speculator", None)
 +    k = getattr(getattr(runner, "speculative_config", None), "num_speculative_tokens", None) or 0
 +    if spec is None or getattr(spec, "candidate_sampler", None) is None or k < 1:
