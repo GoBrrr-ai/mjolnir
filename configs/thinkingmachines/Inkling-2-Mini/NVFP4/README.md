@@ -10,7 +10,7 @@ this page derives from the committed raw data ([history](../../../../benchmarks/
 |---|---|
 | Checkpoint | `thinkingmachines/Inkling-2-Mini` |
 | Format | FlashInfer |
-| Max context | 200K |
+| Max context | 384K |
 | Max concurrency | 8 |
 | Prefill chunk | 8K |
 | Spec decode | DSPARK ×7 |

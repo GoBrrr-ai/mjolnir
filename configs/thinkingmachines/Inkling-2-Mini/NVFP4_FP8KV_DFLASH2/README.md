@@ -10,7 +10,7 @@ this page derives from the committed raw data ([history](../../../../benchmarks/
 |---|---|
 | Checkpoint | `thinkingmachines/Inkling-2-Mini` |
 | Format | NVFP4_FP8KV_DFLASH2 |
-| Max context | 200K |
+| Max context | 384K |
 | Max concurrency | 8 |
 | Prefill chunk | 8K |
 | KV cache | fp8_e4m3 |

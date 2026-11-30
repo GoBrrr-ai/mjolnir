@@ -91,7 +91,16 @@ kv-cache-dtype: fp8_e4m3
 # final notch: the extender's own free-derivative walls at ~57.4 GiB / ~2.25x.
 # ~22 GiB of weights + activation/cudagraph pools; 0.45 — the shared-GPU
 # setting when the Qwen3.8 server lives beside it — fits only ~16K ctx).
-max-model-len: 204800
+# C=2 max-ctx, measured boot ladder 2026-11-30 (DFlash2 stack, 0.95; the pool
+# wobbles a few % boot-to-boot with the extender's transient reserve, and the
+# per-token block cost drift with the cap):
+#   245,760->688,560 (2.80x)  225,280->663,906  212,992->630,339
+#   196,608->592,305 (3.01x)  327,680->877,767 (2.68x)  393,216->1,006,067 (2.56x)
+# 393,216 x2 = 786,432 tokens <= 1,006,067: C=2 with ~218K tokens to spare.
+# A C=3 guarantee would need <=~196,608 and stays knife-edge there (3.01x,
+# 0.4% slack) — not recommended. The boot log's own --kv-cache-memory pin
+# would remove the boot-to-boot wobble; revisit before raising either cap.
+max-model-len: 393216
 max-num-seqs: 8
 max-num-batched-tokens: 8192
 gpu-memory-utilization: 0.95
