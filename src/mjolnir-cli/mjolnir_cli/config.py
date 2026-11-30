@@ -95,8 +95,9 @@ def quant_role(role: str, platform: str = DEFAULT_PLATFORM) -> str:
 # for these constants; they are re-exported here for every existing consumer.
 # The literal VLLM_VERSION line below is grepped by docker-image.yml (`sed
 # 's/^VLLM_VERSION = "..."'`) to sync with the Dockerfile's BASE_IMAGE — keep
-# it equal to the record's vllm_version (tests pin both sides).
-VLLM_VERSION = "0.33.0"
+# the value comment-free and equal to the record's vllm_version (tests pin
+# both sides). The 2026-11-22 nightly; see the Dockerfile header.
+VLLM_VERSION = "0.35.0rc0.dev"
 _thor = REGISTRY[DEFAULT_PLATFORM]
 IMAGE_REPO = _thor.image_repo
 DEFAULT_IMAGE = _thor.default_image
@@ -112,6 +113,8 @@ BACKEND_LABELS = {
     "NVFP4_MJOLNIR_E2M3_VT64K": "Mjolnir fp6 KV + 64K draft vocab",
     "NVFP4_MJOLNIR_E2M3_DSPARK": "Mjolnir fp6 KV + DSpark",
     "NVFP4_MJOLNIR_E2M3_DFLASH2": "Mjolnir fp6 KV + DFlash2",
+    "NVFP4_MJOLNIR_W4A4": "Mjolnir + W4A4 experts",
+    "NVFP4_SFP8": "QSA + FP8 side layers and hyperconnections",
     "NVFP4": "FlashInfer",
     "NVFP4_DFLASH": "FlashInfer + DFlash",
     "NVFP4_DSPARK": "FlashInfer + DSpark",

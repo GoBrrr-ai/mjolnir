@@ -46,12 +46,12 @@ Explore the numbers in [the interactive charts](https://GoBrrr-ai.github.io/mjol
 
 | metric | official `NVFP4` | Mjolnir `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` | change |
 |---|--:|--:|--:|
-| decode (t/s) | 22.7 | 34.2 | +50.9% |
-| prefill (t/s) | 1,746 | 2,943 | +68.6% |
-| TTFT (ms) | 20,068 | 12,986 | −35.3% |
-| ITL (ms) | 44.3 | 29.3 | −33.8% |
+| decode (t/s) | 24.4 | 31.8 | +30.3% |
+| prefill (t/s) | 1,801 | 3,118 | +73.1% |
+| TTFT (ms) | 19,473 | 12,312 | −36.8% |
+| ITL (ms) | 41.4 | 31.5 | −23.8% |
 
-<img src="../../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-decode.png" alt="End-to-end decode throughput" width="100%">
+<img src="../../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-decode.svg" alt="End-to-end decode throughput" width="100%">
 
 <details>
 <summary>How the % and × here are calculated</summary>
@@ -81,7 +81,7 @@ official vLLM · FlashInfer fp8, 1 request: best with **4 drafts** — 25.8 t/s 
 <details>
 <summary>KV capacity</summary>
 
-**official vLLM · FlashInfer · fp8 KV**: **2,022,204 tokens**, 9.9 requests at the full 200K context (vLLM's own estimate).
+**official vLLM · FlashInfer · fp8 KV**: **1,715,683 tokens**, 8.4 requests at the full 200K context (vLLM's own estimate).
 
 <details>
 <summary>How the % and × here are calculated</summary>

@@ -7,11 +7,12 @@
 # envs at serve time (the Thor pins in ENV below are the build default).
 #
 # BUILD CONTEXT = THE REPO ROOT (the image installs src/mjolnir):
-#   docker build -f docker/vllm-thor/Dockerfile -t narandill/mjolnir-vllm:v0.33.0 .
+#   docker build -f docker/vllm-thor/Dockerfile -t narandill/mjolnir-vllm:v0.35.0rc0.dev .
 #   (or: mjolnir image build)
 #
 # Image tags follow the upstream vLLM version this overlays (BASE_IMAGE below):
-# vllm/vllm-openai:v0.33.0 -> narandill/mjolnir-vllm:v0.33.0 (+ :v0.33.0-<sha>).
+# base tag -> narandill/mjolnir-vllm:<same> (+ :<tag>-<sha>); a nightly base pins
+# vllm/vllm-openai:nightly-<sha> and versions as v<next>.0rc0.dev (CI fallback).
 # .github/workflows/docker-image.yml derives the tag from BASE_IMAGE.
 #
 # This is a SMALL OVERLAY, not a from-source build. It takes the official
@@ -47,12 +48,19 @@
 # already merged is skipped, not re-applied.
 #
 # Verified against base:
-#   vllm 0.33.0  (vllm/vllm-openai:v0.33.0, released 2026-11)
-#   flashinfer-python / flashinfer-cubin 0.7.2.post1
-#   torch 2.14.0+cu130 (Triton 3.8.0)
+#   vllm 0.35.0rc0.dev  — the 2026-11-22 nightly, image self-version
+#     0.34.0rc1.dev1133+g647a76866 (setuptools-scm off the v0.34.0 tag;
+#     main is the 0.35 train — the Inkling 2 Mini base, #69028 merged
+#     2026-11-21, v0.35.0 unreleased)
+#   flashinfer-python / flashinfer-cubin 0.7.4  (0.7.3 -> 0.7.4 at this bump;
+#     the fi-* patches re-anchored with offsets, verified by the build gate)
+#   torch 2.14.0+cu130 (Triton 3.8.0); the vllm_flash_attn pin wheel moved —
+#     the hd256 fwd gained a native DescaleTensors path and lost the
+#     dedicated sm100_hd256_2cta_fmha_forward.py (two patches retired, see
+#     PATCHES.md)
 #
 # Build (on Thor or any arm64 builder; repo-root context):
-#   docker build -f docker/vllm-thor/Dockerfile -t narandill/mjolnir-vllm:v0.33.0 .
+#   docker build -f docker/vllm-thor/Dockerfile -t narandill/mjolnir-vllm:v0.35.0rc0.dev .
 #
 # Base image lineage: vllm/vllm-openai (aarch64, CUDA 13.0, Ubuntu 24.04,
 # Python 3.12). JetPack 7.x on Thor ships CUDA 13.0, so the runtime driver
@@ -60,17 +68,19 @@
 # CUDA 13.0 only and the `-ubuntu2404` suffix tag is gone: the plain
 # version tag IS the ubuntu2404 aarch64 build.)
 
-ARG BASE_IMAGE=vllm/vllm-openai:v0.33.0
-# Pinned digest so the default build is reproducible. Override with
-# --build-arg BASE_IMAGE=vllm/vllm-openai@<digest> (or the floating tag,
-# though the floating tag is the recommended BUMP path, see above).
-ARG BASE_IMAGE_DIGEST=vllm/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
+ARG BASE_IMAGE=vllm/vllm-openai:nightly-647a76866b4559a74e27d1c6b55fbffe85c07ce4
+# Pinned digest so the default build is reproducible: the NIGHTLY's arm64
+# leaf (published 2026-11-22; vllm 0.35.0rc0.dev1133+g647a76866 — the first
+# nightly carrying the Inkling 2 Mini support, #69028 merged 2026-11-21).
+# While this ARG holds a value it WINS over BASE_IMAGE — override THIS one
+# (or empty it) to float.
+ARG BASE_IMAGE_DIGEST=vllm/vllm-openai@sha256:135d65d5db70272271d40f4bd438f10b6fe2eb78a7df3d2c80b947243f33c804
 
 FROM ${BASE_IMAGE_DIGEST:-${BASE_IMAGE}}
 
 ARG MJOLNIR_REVISION=unknown
 LABEL org.opencontainers.image.title="Mjolnir — vLLM for Jetson AGX Thor (sm_110)" \
-        org.opencontainers.image.description="vllm-openai v0.33.0 aarch64 overlay: the Mjolnir decode-attention kernel (--attention-backend MJOLNIR) + hand-adapted vLLM PR fixes + Thor sm_110 patches (docker/vllm-thor/PATCHES.md)" \
+        org.opencontainers.image.description="vllm-openai nightly (0.35.0rc0.dev, 2026-11-22) aarch64 overlay: the Mjolnir decode-attention kernel (--attention-backend MJOLNIR) + hand-adapted vLLM PR fixes + Thor sm_110 patches (docker/vllm-thor/PATCHES.md)" \
         org.opencontainers.image.source="https://github.com/thor-arena/mjolnir" \
         org.opencontainers.image.revision="${MJOLNIR_REVISION}" \
         org.opencontainers.image.licenses="Apache-2.0 AND BSD-3-Clause"
@@ -133,6 +143,7 @@ assert mjolnir.kvdtype.register(), "fp6_e2m3 KV dtype registration failed"
 from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
 assert get_kv_quant_mode("fp6_e2m3") == KVQuantMode.CUSTOM, "fp6_e2m3 KV dtype not registered"
 import mjolnir.calibrate, mjolnir.kvfp6, mjolnir.kvscales, mjolnir.qpack  # noqa: F401 (pure-python, no GPU)
+import mjolnir.qwen4exp.ple_disk_cache, mjolnir.qwen4exp.ple_disk_table  # noqa: F401 (NumPy only)
 eps = [e for e in md.entry_points(group="vllm.general_plugins") if e.name == "mjolnir"]
 assert eps and eps[0].value == "mjolnir:register", "mjolnir vllm.general_plugins entry point missing"
 print("mjolnir-kernel", mjolnir.__version__, "->", mjolnir.BACKEND_PATH)
@@ -149,18 +160,24 @@ import importlib, importlib.util, pathlib, py_compile
 root = pathlib.Path(importlib.util.find_spec("vllm").origin).parent
 touched = [
     "v1/attention/backends/flashinfer.py",
-    "v1/worker/gpu/cudagraph_utils.py",
+    "v1/worker/gpu/spec_decode/autoregressive/speculator.py",
     "v1/worker/gpu/spec_decode/dflash/speculator.py",
-    "v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py",
     "v1/attention/backends/fa_utils.py",
     "v1/attention/backends/registry.py",
-    "model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
-    "model_executor/layers/fused_moe/oracle/mxfp4.py",
-    "model_executor/layers/quantization/utils/mxfp4_utils.py",
-    "model_executor/layers/fused_moe/experts/gpt_oss_triton_kernels_moe.py",
-    "model_executor/layers/fused_moe/experts/cutlass_moe.py",
     "vllm_flash_attn/cute/interface.py",
-    "vllm_flash_attn/cute/sm100_hd256_2cta_fmha_forward.py",
+    "models/qwen4_exp/nvidia/model.py",
+    "models/qwen4_exp/nvidia/qsa.py",
+    # the Qwen3.8-Flash-Next stack
+    "model_executor/model_loader/default_loader.py",
+    "model_executor/model_loader/weight_utils.py",
+    "models/qwen4_exp/nvidia/ngram_embedding.py",
+    "models/qwen4_exp/nvidia/mtp.py",
+    "models/qwen4_exp/nvidia/hyperconnection.py",
+    # the Inkling 2 sm_110 conv/mix fallback + the FA4 rel-attention gate
+    "models/inkling2/nvidia/ops/conv_mix.py",
+    "models/inkling2/nvidia/attention.py",
+    "models/inkling2/nvidia/vision.py",
+    "model_executor/kernels/linear/mxfp8/flashinfer.py",
 ]
 for rel in touched:
     py_compile.compile(str(root / rel), doraise=True)
@@ -172,6 +189,39 @@ import vllm.v1.core.kv_cache_utils
 import vllm.v1.core.kv_cache_coordinator
 import vllm.v1.core.single_type_kv_cache_manager
 print("imports OK, vllm", vllm.__version__)
+
+# The QSA impl-swap contract, checked at build time (the build host has
+# no GPU — this is an import-level signature/subclass assert only; the
+# kernel itself always runs on the device, see qsa_impl.py): the kernel
+# package must subclass
+# THIS base's stock impl under its 0.34 name and expose the kw-only forward
+# the layer's _run_qsa call site uses. Catches the rename/arity class of
+# drift at build time instead of at first serving.
+import inspect
+
+import mjolnir.qsa_impl as _qsa_impl
+
+# qsa <-> model is order-sensitive upstream (qsa does `from . import model`
+# mid-file): model must be imported first, as every vLLM runtime path does.
+import vllm.models.qwen4_exp.nvidia.model as _qsa_model_mod  # noqa: F401
+import vllm.models.qwen4_exp.nvidia.qsa as _qsa_mod
+
+_cls = _qsa_impl.build_impl_class()
+assert issubclass(_cls, _qsa_mod.Qwen4ExpQSAImpl), (
+    f"mjolnir QSA impl does not subclass this base's Qwen4ExpQSAImpl "
+    f"(mro[1]={_cls.__mro__[1].__module__}.{_cls.__mro__[1].__name__})"
+)
+_params = inspect.signature(_cls.forward).parameters
+_positional = [p.name for p in _params.values()
+               if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
+assert _positional == ["self", "layer", "query", "kv_cache", "attn_metadata", "output"], (
+    f"QSA impl forward positional surface drifted: {_positional}"
+)
+for _kw in ("token_to_req", "use_prefill_config", "output_gate"):
+    assert _kw in _params and _params[_kw].kind is inspect.Parameter.KEYWORD_ONLY, (
+        f"QSA impl forward is missing the kw-only {_kw!r} the 0.34 _run_qsa passes"
+    )
+print("qsa swap contract: subclass + kw-only forward OK")
 PY
 
 # ── GPU gate for the Thor fused-draft-decode kernel (needs a CUDA device) ────
@@ -205,7 +255,7 @@ RUN cp -r /opt/vllm-patches/patches /usr/share/doc/mjolnir/patches
 RUN rm -rf /opt/vllm-patches && true
 
 # ── Build ──────────────────────────────────────────────────────────────────
-#   docker build -f docker/vllm-thor/Dockerfile -t narandill/mjolnir-vllm:v0.33.0 .
+#   docker build -f docker/vllm-thor/Dockerfile -t narandill/mjolnir-vllm:v0.35.0rc0.dev .
 #
 # This is a thin overlay: the heavy lifting (CUDA kernels for SM 11.0a) comes
 # from the prebuilt wheel in the base image. The first server launch pays a

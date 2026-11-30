@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/hero.jpg" alt="Mjolnir — faster, bigger-context LLM serving at the edge: a dedicated decode kernel, a tuned vLLM image, one CLI" width="100%">
+  <img src="assets/hero.webp" alt="Mjolnir — faster, bigger-context LLM serving at the edge: a dedicated decode kernel, a tuned vLLM image, one CLI" width="100%">
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/mjolnir-kernel/"><img src="https://img.shields.io/pypi/v/mjolnir-kernel?label=mjolnir-kernel&color=eb6834" alt="mjolnir-kernel on PyPI"></a>
   <a href="https://pypi.org/project/mjolnir-cli/"><img src="https://img.shields.io/pypi/v/mjolnir-cli?label=mjolnir-cli&color=2a78d6" alt="mjolnir-cli on PyPI"></a>
   <a href="https://hub.docker.com/r/narandill/mjolnir-vllm"><img src="https://img.shields.io/docker/v/narandill/mjolnir-vllm?label=docker&sort=semver&arch=arm64&color=1baf7a" alt="narandill/mjolnir-vllm on Docker Hub"></a>
-  <img src="https://img.shields.io/badge/vLLM-0.33.0-blue" alt="vLLM 0.33.0">
+  <img src="https://img.shields.io/badge/vLLM--blue" alt="vLLM ">
   <img src="https://img.shields.io/badge/platforms-Jetson%20Thor%20%C2%B7%20Orin%20%C2%B7%20DGX%20Spark-76b900" alt="Supported platforms: Jetson AGX Thor, Jetson Orin, DGX Spark">
   <a href="https://github.com/GoBrrr-ai/mjolnir/actions/workflows/ci.yml"><img src="https://github.com/GoBrrr-ai/mjolnir/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0">
@@ -50,7 +50,7 @@ Why any of this helps: **every generated token re-reads the whole KV cache** —
 ## <img src="assets/emoji/mjolnir_emoji.png" alt="" width="26" align="absmiddle"> Key Features
 
 <p align="center">
-<img src="assets/benchmarks/thor/Qwen3.8-27B/opening-thor-infographic.jpg" alt="Mjolnir image vs the official vLLM image — end-to-end decode and prefill" width="100%">
+<img src="assets/benchmarks/thor/Qwen3.8-27B/opening-thor-infographic.svg" alt="Mjolnir image vs the official vLLM image — end-to-end decode and prefill" width="100%">
 </p>
 
 <details>
@@ -58,7 +58,7 @@ Why any of this helps: **every generated token re-reads the whole KV cache** —
 
 - **Throughput** (decode, prefill — tokens/s, higher is better): change = (Mjolnir − official) ÷ official × 100. `+57%` = 1.57× the tokens per second. On the infographic a change of +100% or more is written as the multiple Mjolnir ÷ official (`+200%` = `3×`).
 - **Latency** (TTFT, ITL — milliseconds, lower is better): change = (Mjolnir − official) ÷ official × 100, so a negative value is a **latency reduction**: `−27%` = 27% fewer milliseconds. It is *not* the reciprocal speedup official ÷ Mjolnir − 1, which reads larger for the same pair.
-- **Worked example** (Jetson AGX Thor, 8K context, 1 request): TTFT 4,243 → 3,467 ms: (3,467 − 4,243) ÷ 4,243 × 100 = **−18.3%** (a latency reduction of 18.3%). The reciprocal speedup would be 4,243 ÷ 3,467 = 1.22× (+22.4%) — the same measurement, a different convention.
+- **Worked example** (Jetson AGX Thor, 4K context, 1 request): TTFT 2,253 → 1,983 ms: (1,983 − 2,253) ÷ 2,253 × 100 = **−12.0%** (a latency reduction of 12.0%). The reciprocal speedup would be 2,253 ÷ 1,983 = 1.14× (+13.6%) — the same measurement, a different convention.
 - **Values**: the mean over the measured runs per cell (6 measured after 2 warm-ups, llama-benchy): decode = generated tokens ÷ generation time per request (summed over requests at higher concurrency), prefill = prompt tokens ÷ prompt-processing time, TTFT = time to the first content token, ITL = 1000 ÷ the per-request decode rate.
 - **Colors**: green = better by at least 3%, grey = within ±3% (`E2E_NOISE_PCT`), red = worse by at least that. With speculative decoding a single decode cell moves more between runs (acceptance depends on the prompt), so repeat (`--repeat`) before reading a few-% difference.
 
@@ -69,19 +69,19 @@ Why any of this helps: **every generated token re-reads the whole KV cache** —
     <td width="33%" valign="top" align="center">
       <br>
       <h3>🚀&nbsp;<a href="docs/platforms/thor/README.md#end-to-end">Faster decode</a></h3>
-      <p><b>+55% tokens/s</b> vs the official vLLM image. MTP with <b>5 draft tokens</b>: an fp8 lm_head and a 64K draft vocabulary.</p>
+      <p><b>+54% tokens/s</b> vs the official vLLM image. MTP with <b>5 draft tokens</b>: an fp8 lm_head and a 64K draft vocabulary.</p>
       <br>
     </td>
     <td width="33%" valign="top" align="center">
       <br>
       <h3>⏱️&nbsp;<a href="docs/platforms/thor/README.md#end-to-end">Faster prompts</a></h3>
-      <p><b>+78%</b> prefill throughput, <b>−18%</b> time to first token.</p>
+      <p><b>+153%</b> prefill throughput, <b>−12%</b> time to first token.</p>
       <br>
     </td>
     <td width="33%" valign="top" align="center">
       <br>
       <h3>🧠&nbsp;<a href="docs/platforms/thor/kernel/kv-cache-size.md">More context per GB</a></h3>
-      <p>The 6-bit <code>e2m3</code> KV cache holds <b>+31% tokens</b> in the same memory.</p>
+      <p>The 6-bit <code>e2m3</code> KV cache holds 25% fewer bytes per token, so more tokens in the same memory.</p>
       <br>
     </td>
   </tr>
@@ -153,7 +153,7 @@ curl -s http://localhost:6001/v1/chat/completions \
 
 ```bash
 docker run --rm -it --gpus all --ipc host -p 8000:8000 \
-  narandill/mjolnir-vllm:v0.33.0 <model> --kv-cache-dtype fp8 --attention-backend MJOLNIR
+  narandill/mjolnir-vllm <model> --kv-cache-dtype fp8 --attention-backend MJOLNIR
 ```
 
 ## Supported Hardware
@@ -180,8 +180,10 @@ kernel results exist for its headline model — its own kernel case study.
     <tr><th align="left" width="25%">model</th><th align="center" width="25%"><center><a href="docs/platforms/thor/README.md"><img src="assets/emoji/mjolnir_thor_emoji.png" alt="" width="20" align="absmiddle"> <strong>Jetson AGX Thor</strong></a></center></th><th align="center" width="25%"><center><a href="docs/platforms/spark/README.md"><img src="assets/emoji/mjolni_spark_emoji.png" alt="" width="20" align="absmiddle"> <strong>DGX Spark</strong></a></center></th><th align="center" width="25%"><center><a href="docs/platforms/orin/README.md"><img src="assets/emoji/mjolnir_orin_emoji.png" alt="" width="20" align="absmiddle"> <strong>Jetson Orin</strong></a></center></th></tr>
   </thead>
   <tbody>
-    <tr><td align="left"><a href="configs/Qwen/Qwen3.8-27B/README.md">Qwen3.8-27B</a></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3_LMH8_VT64K">✅ 36.4 t/s</span></td><td align="center">✅</td><td align="center"><span title="AWQ_MJOLNIR_VT64K">✅ 24.3 t/s</span></td></tr>
+    <tr><td align="left"><a href="configs/Qwen/Qwen3.8-27B/README.md">Qwen3.8-27B</a></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3_LMH8_VT64K">✅ 40.7 t/s</span></td><td align="center">✅</td><td align="center"><span title="AWQ_MJOLNIR_VT64K">✅ 24.3 t/s</span></td></tr>
     <tr><td align="left"><a href="configs/nvidia/Qwen3.6-35B-A3B/README.md">Qwen3.6-35B-A3B</a></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3">✅ 126.2 t/s</span></td><td align="center">—</td><td align="center">—</td></tr>
+    <tr><td align="left"><a href="configs/nvidia/Qwen3.8-Flash-Next/README.md">Qwen3.8-Flash-Next</a></td><td align="center"><span title="NVFP4_SFP8">✅ 40.5 t/s</span></td><td align="center">—</td><td align="center">—</td></tr>
+    <tr><td align="left"><a href="configs/thinkingmachines/Inkling-2-Mini/README.md">Inkling-2-Mini</a></td><td align="center"><span title="NVFP4_FP8KV_DFLASH2_FP8D">✅ 70.7 t/s</span></td><td align="center">—</td><td align="center">—</td></tr>
   </tbody>
 </table>
 
@@ -252,7 +254,7 @@ Every command, sub-command and option, with defaults: **[the CLI reference](docs
 ├── docker/vllm-thor/           the image: Dockerfile, patches/, apply/verify gates, PATCHES.md
 ├── configs/                    model configs (NVFP4_MJOLNIR_E2M3_LMH8_VT64K default, NVFP4 = FlashInfer, NVFP4_FA2)
 ├── benchmarks/raw/verify/      raw verify results (one JSON per stage run) — the charts' only input
-├── assets/benchmarks/          generated charts (`*.png`)
+├── assets/benchmarks/          generated charts (SVG; the hero banners stay JPEG)
 ├── docs/platforms/             per-platform pages + the kernel case studies (rendered)
 ├── research/                   the autoresearch program + ledger
 └── .opencode/                  OpenCode agents (autoresearch, researchers, engineer, debugger)

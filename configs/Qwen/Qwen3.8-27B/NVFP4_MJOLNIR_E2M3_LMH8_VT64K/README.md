@@ -34,12 +34,12 @@ Explore the numbers in [the interactive charts](https://GoBrrr-ai.github.io/mjol
 
 | metric | official `NVFP4` | Mjolnir `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` | change |
 |---|--:|--:|--:|
-| decode (t/s) | 22.7 | 34.2 | +50.9% |
-| prefill (t/s) | 1,746 | 2,943 | +68.6% |
-| TTFT (ms) | 20,068 | 12,986 | −35.3% |
-| ITL (ms) | 44.3 | 29.3 | −33.8% |
+| decode (t/s) | 24.4 | 31.8 | +30.3% |
+| prefill (t/s) | 1,801 | 3,118 | +73.1% |
+| TTFT (ms) | 19,473 | 12,312 | −36.8% |
+| ITL (ms) | 41.4 | 31.5 | −23.8% |
 
-<img src="../../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-decode.png" alt="End-to-end decode throughput" width="100%">
+<img src="../../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-decode.svg" alt="End-to-end decode throughput" width="100%">
 
 <details>
 <summary>How the % and × here are calculated</summary>
@@ -62,21 +62,6 @@ Mjolnir · fp6 KV + fp8 lm_head + 64K draft vocab, 1 request: best with **6 draf
 - **tokens/step** = 1 + accepted draft tokens ÷ verify steps, from vLLM's speculative-decoding counters read before and after the block; **accept @i** = the share of verify steps whose i-th draft was accepted.
 - **decode t/s per request** = (generated tokens − 1) ÷ (time of the last token − time of the first token); **aggregate t/s** = all generated tokens ÷ the block's wall time.
 - ★ = the draft count with the highest decode t/s for that config and concurrency.
-
-</details><br />
-</details>
-
-<details>
-<summary>KV capacity</summary>
-
-**Mjolnir · fp6 e2m3 KV + fp8 lm_head + 64K draft vocab**: **2,608,065 tokens**, 12.7 requests at the full 200K context (vLLM's own estimate).
-
-<details>
-<summary>How the % and × here are calculated</summary>
-
-- **KV tokens** and KV memory come from vLLM's own startup log ("GPU KV cache size", "Available KV cache memory") for the same model and memory budget.
-- **vs first** = this row's KV tokens ÷ the first row's (`1.33×` = 33% more tokens).
-- **fits @ L** = ⌊KV tokens ÷ (L + 2,048 prompt + 128 generated)⌋ — whole requests of the e2e bench's shape that fit at once (`max-num-seqs` ignored).
 
 </details><br />
 </details>

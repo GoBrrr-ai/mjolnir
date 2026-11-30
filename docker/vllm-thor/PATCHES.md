@@ -1,23 +1,21 @@
 # vLLM Thor PR Patches
 
-Ten vLLM PR fixes / Thor-authored patches, **hand-adapted** onto the vLLM
-base (not a raw `git apply` of the upstream PR diffs — the two originals
-because the base code has diverged from each PR's base, the Thor-authored
-ones to add capabilities the stock backends don't have), plus the
-**Mjolnir attention-backend name** (`AttentionBackendEnum.MJOLNIR` — see
-"The Mjolnir attention backend" below), two for a capability the upstream
-backends don't yet have, two `sm_110` gate probes (see "Thor sm_110 gate
-probes" below), one dispatch-side `sm_110` draft-CG shape gate (see "Thor
-sm_110 draft-CG shape gate" below), one **flashinfer-side** sm_110
-enablement hunk (see "Thor sm_110 GDN prefill enablement (flashinfer
-side)" below), one hd256 FP8-KV kernel + policy patch (probe-gated, T11
-canary in `kernel_test_sm110_gates.py`), one hd256 1CTA decode carve-out
-(see "Thor hd256 1CTA decode carve-out (v11, 2026-09-24)" below) and two
-**sm_110 MoE backend gate fixes** (see "Thor MoE backend gates on sm_110"
-below). Thirteen vLLM-side patches in total, applied by
-`apply_patches.py` onto the installed vllm package **and** the installed
-flashinfer package (two more patches there); verified by
-`verify_patches.py`.
+Twenty-two vLLM-side patches (**22** sentinels green on the pinned base
+`vllm/vllm-openai@sha256:135d65d5…`; the leaned production set — the run
+record: `docs/inkling2-thor-run.md`), **hand-adapted** onto
+more are retired-on-file keepers for the GDN retest), **hand-adapted** onto
+the vLLM base (not a raw `git apply` of the upstream PR diffs — the two
+originals because the base code has diverged from each PR's base, the
+Thor-authored ones to add capabilities the stock backends don't have), plus
+the **Mjolnir attention-backend name** (`AttentionBackendEnum.MJOLNIR` — see
+"The Mjolnir attention backend" below) and one **flashinfer-side** fp6 hunk
+(see "fp6 prefill direct-read" below). In total: **22 vLLM-side
+patches** (incl. the CuTe DSL NVFP4 MoE sm_110 pair below and the
+**Qwen3.8-Flash-Next (qwen4_exp) stack**: env-gated hooks into the
+`mjolnir.qwen4exp` modules — see "Qwen3.8-Flash-Next
+(qwen4_exp) serving stack" below), applied by `apply_patches.py` to the installed vllm package
+**and** the installed flashinfer package (two more patches there, plus two
+retired-and-commented); verified by `verify_patches.py`.
 
 The retired GEMV decode kernel patch (`thor-fa4-hd256-gemv-decode-sm110.patch`)
 and its kernel were removed when the Mjolnir kernel replaced them; the last
@@ -44,26 +42,101 @@ snapshot is the git tag `gemv-archive`: [`gemv-archive:deprecated/gemv/`](https:
 - `thor-spec-decode-split-topp.patch` — #58231 merged 2026-10-19 is in the
   base (the probability-space pivot, byte-identical predicate).
 
-Base this was verified against: **vllm 0.33.0** (`vllm/vllm-openai:v0.33.0`),
-FlashInfer 0.7.2.post1, torch 2.14.0+cu130.
+**Retired at the v0.34.0 bump (2026-11-16)** — all four are in the base now:
+
+- `49652-draft-decode-capture.patch` — the 0.34 speculator rework makes the
+  draft-decode graph shapes explicit: `AutoregressiveSpecimator.init_cudagraph_manager`
+  constructs the draft decode manager with `decode_query_lens={1:
+  max_num_reqs}` (fixed query length 1 — this patch's exact semantics) plus
+  a draft-specific `get_draft_decode_cudagraph_request_sizes()`; the
+  Dynamic-SD candidate expansion moved out of `CudaGraphManager
+  ._init_candidates` into the opt-in `specialize_spec_tokens` capture path.
+  The old guard's hunk target no longer exists.
+- `thor-sm110-mxfp4-moe-gate.patch` — #62133 is in the release: the GPT-OSS
+  MXFP4 selector carries the SM110 clause ("Jetson Thor (SM110): MARLIN
+  stays the default", `oracle/mxfp4.py`) and `_swizzle_mxfp4` applies
+  `is_persistent` + `epilogue_subtile=1` for families (100, 110, 120).
+- `thor-sm110-cutlass-fp4-moe-guard.patch` — #62275 is in the release:
+  `CutlassMoEMethod._supports_current_device` allows families (100, 120)
+  with the "SM110 excluded: grouped NVFP4 kernel is sm100-only" comment.
+- `thor-qwen4-topk-sm110.patch` — #56102 is in the release:
+  `qsa_indexer.py`'s `use_cooperative_topk` carries
+  `not is_device_capability_family(110)` (the #47266-class family guard).
+
+Base this was verified against: **vllm 0.34.0** (`vllm/vllm-openai:v0.34.0`,
+tag `62d4bc3c7`), FlashInfer 0.7.3, torch 2.14.0+cu130, vllm-flash-attn
+pin `d8dca8f06c74`. The full stack applies on the pristine tag and every
+`verify_patches` sentinel passes (no-GPU gate, 2026-11-16); the image build
+awaits the release image on the hub.
+
+**Retired at the v0.35.0rc0.dev nightly bump (2026-11-22)** — all three are
+in the nightly now (image self-version `0.34.0rc1.dev1133+g647a76866`;
+`647a7686`):
+
+- `64739-safetensors-index-subdir.patch` — base-covered: both hunks skip as
+  already applied on the nightly wheel (the loader finds index-listed
+  subdirectory shards stock).
+- `thor-fa4-hd256-fp8-sm110.patch` — the hd256 forward grew a **native
+  `DescaleTensors` path** (`flash_fwd_sm100.py`: `q/k/v_descale`,
+  `_load_effective_descales`, per-(batch, kv-head) descales in the softmax —
+  the #2454-class descale work, landed) and lost the dedicated
+  `sm100_hd256_2cta_fmha_forward.py` entirely; the hand descale port and the
+  `_fa4_hd256_fallback_reason` grant have nothing to anchor on. The
+  head-size-blind FP8 grant in `thor-fa4-fp8kv-sm110` covers hd256 too (its
+  probe exercises the hd128 shape — the hd256+FP8 combination is validated
+  by the e2e legs, not a one-shot probe).
+- `thor-fa4-hd256-1cta-decode-sm110.patch` — `hd256_use_2cta` is gone from
+  `interface.py`; the heuristics moved to `config.py`
+  (`default_pack_gqa`/`prefer_hd256_2cta`) and already gate on
+  `device_capacity in (10, 11)`. Re-tune on-device at the 0.35 bump if the
+  1.56× decode-shaped 1CTA win reproduces on the new kernel generation.
+
+Base this was verified against: the **2026-11-22 nightly**
+(`vllm/vllm-openai:nightly-647a7686…`, arm64 leaf `135d65d5db702…`; vLLM
+`0.34.0rc1.dev1133+g647a76866`, FlashInfer **0.7.4**, torch 2.14.0+cu130).
+The full stack applies and every `verify_patches` sentinel passes
+(no-GPU gate, 2026-11-23 post-lean; 22 vLLM + 2 FlashInfer fixes).
 
 | File | PR | What it fixes |
 |------|----|---------------|
-| `50885-flashinfer-full-cudagraph.patch` | [#50885](https://github.com/vllm-project/vllm/pull/50885) (closed unmerged) | Capture **FULL** decode cudagraphs for spec-decode on the FlashInfer **native** (non-trtllm) path — uniform multi-token verify batches. **0.33.0 slim-down:** the base now carries the wrapper plumbing itself (`_get_decode_wrapper(batch_size, use_cudagraph, q_len_per_req)`, the tuple-keyed `_decode_wrappers_cudagraph`, `fast_plan_decode` threading `q_len_per_req` into FlashInfer's `fast_decode_plan` — which since 0.7.2 plans uniform multi-token queries on the fa2 tensor-core backend). What remains Thor-side is the *policy*: the `flashinfer_supports_uniform_multi_token_decode()` probe (does the installed FI accept `q_len_per_req`), the `supports_spec_as_decode` OR-term and the `get_cudagraph_support` UNIFORM_BATCH grant (both gated on the probe + non-trtllm + causal) and the `build()` per-request `num_input_tokens`/`q_len_per_req` computation (previously fa2-native-only, pre-SM90). Without it sm_110 spec decode still falls to PIECEWISE graphs. |
-| `49652-draft-decode-capture.patch` | [#49652](https://github.com/vllm-project/vllm/pull/49652) (closed unmerged) | Autoregressive (MTP) **draft-decode** cudagraph capture under **Dynamic SD**. The draft decoder always processes 1 token/request, so its graphs must stay at fixed query length 1 instead of following the target's dynamic-SD verify schedule. |
-| `thor-fused-draft-decode-fi-native-update.patch` | — (Thor-authored) | **Implement `update_draft_decode_metadata` for the FlashInfer backend** so the spec-decode loop can use the **fused multi-step draft decode** instead of the "rebuild attention metadata between draft steps" fallback. The upstream contract is a `pass` stub for trtllm-gen (0.33.0: one trtllm-gen decode build serves every step); the patch ORs `supports_draft_decode_metadata_update` with the FI-native full-cudagraph, single-rank, non-DCP, non-trtllm case and replaces the stub with `_advance_fi_decode_plan_kernel`, which re-derives the FI decode plan (`paged_kv_indptr`/`last_page_len`/`page_indices`) **on the GPU** from the advancing `seq_lens` + block table — the same formula as `build()`, but capture-safe (no host sync, no D2D index copy) so it replays correctly inside the draft CUDA graph. Pays off only at **K ≥ 3** (MTP3 / DSpark K≥2); a deliberate no-op at K=2. |
+| `50885-flashinfer-full-cudagraph.patch` | [#50885](https://github.com/vllm-project/vllm/pull/50885) (closed unmerged) | Capture **FULL** decode cudagraphs for spec-decode on the FlashInfer **native** (non-trtllm) path — uniform multi-token verify batches. **0.33.0 slim-down:** the base now carries the wrapper plumbing itself (`_get_decode_wrapper(batch_size, use_cudagraph, q_len_per_req)`, the tuple-keyed `_decode_wrappers_cudagraph`, `fast_plan_decode` threading `q_len_per_req` into FlashInfer's `fast_decode_plan` — which since 0.7.2 plans uniform multi-token queries on the fa2 tensor-core backend). What remains Thor-side is the *policy*: the `flashinfer_supports_uniform_multi_token_decode()` probe (does the installed FI accept `q_len_per_req`), the `supports_spec_as_decode` OR-term and the `get_cudagraph_support` UNIFORM_BATCH grant (both gated on the probe + non-trtllm + causal) and the `build()` per-request `num_input_tokens`/`q_len_per_req` computation (previously fa2-native-only, pre-SM90). Without it sm_110 spec decode still falls to PIECEWISE graphs. Unchanged on 0.34 (`get_cudagraph_support` is byte-identical 0.33→0.34). |
+| `thor-fused-draft-decode-fi-native-update.patch` | — (Thor-authored) | **Implement `update_draft_decode_metadata` for the FlashInfer backend** so the spec-decode loop can use the **fused multi-step draft decode** instead of the "rebuild attention metadata between draft steps" fallback. The upstream contract is a `pass` stub for trtllm-gen (0.33.0: one trtllm-gen decode build serves every step); the patch ORs `supports_draft_decode_metadata_update` with the FI-native full-cudagraph, single-rank, non-DCP, non-trtllm case and replaces the stub with `_advance_fi_decode_plan_kernel`, which re-derives the FI decode plan (`paged_kv_indptr`/`last_page_len`/`page_indices`) **on the GPU** from the advancing `seq_lens` + block table — the same formula as `build()`, but capture-safe (no host sync, no D2D index copy) so it replays correctly inside the draft CUDA graph. Pays off only at **K ≥ 3** (MTP3 / DSpark K≥2); a deliberate no-op at K=2. **Not granted with a non-causal drafter** (`attention_config.use_non_causal`, 2026-11-29): a DFlash/DFlash2/DSpark block draft on FlashInfer runs through the FI *prefill* wrapper (`thor-dspark-draft-fi-noncausal-cudagraph.patch`), whose plan this in-graph update never advances, and the speculator skips its per-step rebuild whenever the grant is claimed: every FULL replay attended the capture-time plan (Inkling DFlash2 at c2: 0.008 acceptance, 15 tok/s; graphed c1: 0). With the guard the speculator rebuilds before each replay: c1 69.7 tok/s (graphed), c2 52.2/stream, c4 49.0/stream, 3.25–3.50 tokens/step. DSpark's Inkling config drafts on FA4, not FlashInfer, so it never hit this. |
 | `thor-fused-draft-t5-plan-refresh.patch` | — (Thor-authored) | **Rebuild the draft attention metadata on the fused FULL-graph replay path** so host-side per-cycle plan state survives graph replay. `_fused_multi_step_decode` returns before `_build_uniform_attn_metadata` when `cg_mode == FULL`, so any builder that computes per-cycle host state in `build()` — Mjolnir's T5 split-KV **work plan** (`work_buf`/`nsplit_buf`, host-computed from seq_lens) — stays **baked at capture-time seq_lens**: every replayed draft step attends a truncated context and MTP acceptance collapses beyond position 0 (measured 2026-10-18: K=5 acceptance 4.1→**2.04**; eager or `MJOLNIR_ATTN_FUSED_DRAFT=0` healthy). The fix re-runs the build before `run_fullgraph` — the returned metadata is unused (the graph replays baked launches), but the side effect refreshes the persistent plan buffers the graph reads. |
 | `thor-dspark-draft-fi-noncausal-cudagraph.patch` | — (Thor-authored) | **Capture the DSpark non-causal multi-token draft under a FULL CUDA graph** instead of running the draft eagerly. A non-causal drafter (DSpark) routes its draft through the FI *prefill* wrapper — the FI *decode* wrapper cannot express non-causal multi-token (its fa2 kernel is block-causal only for `q_len_per_req > 1`). In cuda-graph mode that prefill wrapper freezes its batch size at creation and reads its KV plan from **persistent** buffers, so one wrapper per captured batch size is needed (`_noncausal_prefill_wrappers_cudagraph`, mirroring `_decode_wrappers_cudagraph`); the draft plans eagerly outside the captured graph and the captured `run()` replays safely across ragged re-plans. Adds the `_get_noncausal_prefill_wrapper_cudagraph` factory, grants a non-causal `UNIFORM_BATCH` in `get_cudagraph_support` (gated on a multi-token drafter, non-SM12x, single-rank DCP), and dispatches the prefill batch to the cudagraph wrapper in `build()`. Lands **after** 50885 (its `get_cudagraph_support` hunk is diffed against 50885's grant). Most bump-fragile patch — see below. |
 | `thor-draft-cg-gate-sm110.patch` | — (Thor-authored) | **Shape-gate the DSpark draft's FULL cudagraph replay on sm_110 (the c1 fix).** The forensics showed the graphed draft is 7–16% *slower* than the eager draft at N=1 (replay overhead eats the launch savings on a tiny 5-layer draft). The gate routes per-step draft batches below `VLLM_THOR_DRAFT_CG_MIN_BATCH` requests (default **2**; min 1, where 1 = today's behavior) through the **existing eager fallback** via the dispatch's `need_eager` channel — no new eager path, no capture-logic changes. sm_110 only: off sm_110 the decision helper is a structural no-op (always CG). One-shot `THOR draft-CG gate: …` log lines; any gate evaluation error degrades to the CG behavior (logged once). Probe-gated, inert on non-sm_110, default N=1→eager. |
-| `thor-fa4-hd256-1cta-decode-sm110.patch` | — (Thor-authored) | **The 1CTA decode carve-out for the FA4 hd256 kernel (the v11 "N-2 decode" workstream).** Decode-shaped hd256 calls — `max_seqlen_q <= 8` (decode M 1..8, incl. MTP verify; prefill is 1024+), non-local, dense or paged-128 TMA (the kernel's only legal paged mode) — now OR into the `hd256_use_2cta` carve-out in `vllm_flash_attn/cute/interface.py` (one hunk), so the kernel drops its 2CTA cluster to a single CTA (`cluster (1,1)`, `CtaGroup.ONE`): a **1.56× decode win** at L=8192 M=1 (clean micro-bench 2CTA 323 µs → 1CTA 207 µs), with 1CTA == 2CTA == fp32-ref within fp8 tolerance; the kernel file is untouched and the 2CTA prefill path is unchanged (separate compile keys coexist in one process). |
-| `thor-mjolnir-attention-backend.patch` | — (Thor-authored) | **The `MJOLNIR` attention-backend name.** Adds `MJOLNIR = "mjolnir.backend.MjolnirAttentionBackend"` to `AttentionBackendEnum` (`v1/attention/backends/registry.py`), so `vllm serve <model> --attention-backend MJOLNIR` parses (the CLI resolves the name through the enum *before* plugins could add one — an `Enum` cannot grow at runtime) and `Attention.__init__`'s `AttentionBackendEnum[backend.get_name()]` round-trip works. The class itself comes from the `mjolnir-kernel` package, installed by the `Dockerfile`; its `vllm.general_plugins` entry point also maps `CUSTOM` to the same class, so a stock vLLM can use `--attention-backend CUSTOM`. Also makes **FlashAttention 4 the Mjolnir backend's default fallback** (its prefill/mixed-step backend) on sm_110 — see "The Mjolnir attention backend" below. |
+| `thor-fa4-hd256-1cta-decode-sm110.patch` | — (Thor-authored) | **RETIRED at the 0.35.0rc0.dev nightly (see above).** The 1CTA decode carve-out for the FA4 hd256 kernel (the v11 "N-2 decode" workstream).** Decode-shaped hd256 calls — `max_seqlen_q <= 8` (decode M 1..8, incl. MTP verify; prefill is 1024+), non-local, dense or paged-128 TMA (the kernel's only legal paged mode) — now OR into the `hd256_use_2cta` carve-out in `vllm_flash_attn/cute/interface.py` (one hunk), so the kernel drops its 2CTA cluster to a single CTA (`cluster (1,1)`, `CtaGroup.ONE`): a **1.56× decode win** at L=8192 M=1 (clean micro-bench 2CTA 323 µs → 1CTA 207 µs), with 1CTA == 2CTA == fp32-ref within fp8 tolerance; the kernel file is untouched and the 2CTA prefill path is unchanged (separate compile keys coexist in one process). |
+| `thor-inkling2-sm110-conv-mix.patch` | — (Thor-authored) | **Inkling 2 Mini on sm_110.** The nightly wheel's prebuilt inkling2 kernels (`csrc/inkling2`: `conv_mix`, `allreduce_conv_mix`, `seq_parallel`) carry no sm_110 cubins — CMake's `INKLING2_KERNEL_ARCHS` is `9.0a;10.0f;10.3f` only (upstream #69167 open) — so the first `torch.ops._C.inkling2_conv_mix` launch dies with "no kernel image … for the device" at the memory-profiling run. The patch routes the TP1 conv/mix through the stock SM12x torch-compose fallback (`short_conv` + `attn_res`, both Triton → sm_110 JIT) on Thor, env-reversible: `MJOLNIR_INKLING2_CONV_MIX_NATIVE=1` forces the native kernels once the base carries sm_110 cubins. The TP>1 all-reduce/seq-conv kernels stay native-only — TP1 configs until #69167 lands in a pin. Everything else in the model is Triton/gluon or FlashInfer-JIT and compiles for sm_110 at runtime. |
+| `thor-inkling2-fa4-rel-sm110.patch` | — (Thor-authored) | **Inkling 2's own attention + ViT on sm_110 FA4.** The model owns attention (`Inkling2AttentionBackend`; per-token sinks, sheared rel-bias) and gates its FA4 path on `use_sm100_kernels()` — the else-branch is the Triton-sm90 pair, fine on sm90, dead-slow assumption on Thor. Patched to run the tml-FA4 sheared-bias kernel on sm_110 too (runtime-compiled `sm_110a`, probed OK dense+paged), env-off `MJOLNIR_INKLING2_FA4_REL=0`. The **vision encoder** (`vision.py`) hardcoded `fa_version = 2 if family(120) else 3` — and the wheel's `_vllm_fa2_C`/`_vllm_fa3_C` carry **sm_80/sm_90a cubins only** (FA2's PTX also needs a newer driver JIT than the 580/CUDA-13.0 stack accepts), so the encoder-cache profiling run died with `no kernel image` (`hopper/flash_fwd_launch_template.h:172`) right after weight load — the crash that looked like a target/draft backend bug. Routed to the same tml gate. The **plain `FLASH_ATTN` legs** (DSpark draft, pass-cache attn) get a stock `get_flash_attn_version` sm_110 branch in the backend patch's fa_utils hunk (`major == 11 → FA4`, env-off `MJOLNIR_FA2_ON_SM110=1`; stock majors 9/10 only → FA2). The `_vllm_fa*` sm_110 rebuild was probed and parked (scratch `.fa110/`, not shipped): the fork pins FA2 gencode `8.0+PTX` / FA3 `9.0a` per-file, so an ext rebuild is a fork-level change — the cutedsl/tml runtime paths need no ext. |
+| `thor-inkling2-ll120gate.patch` | [#69168](https://github.com/vllm-project/vllm/pull/69168) (merged-in-pin, family(120)-gated) | **E10 KEPT: the low-M GEMM trio gates → 110, default-ON.** `use_sm12x_bf16_ll_gemm`/`use_qkv_bmm` admit sm_110: the low-M linear leaves plain `F.linear` for the Triton split-K/blend path (the M-shape checks self-gate). The run's best step reads (19.78 env-arm / 19.70 plain confirm) and the eager tail 52.7→52.0. Escape `MJOLNIR_INKLING2_NO_LL120`. |
+| `thor-inkling2-dflash2.patch` | — (tonyd2wild's DFlash2 patches, re-anchored; NOTICE §7) | **The DFlash2 drafter for Inkling 2** (`incoai/Inkling-2-Mini-DFlash2`, `method: dflash`, K=7). Stock vLLM loads the checkpoint but drafts wrong in three silent ways: (1) the drafter's `selector_softcap_mode: after_correction` (soft-cap the selector's unary + edge scores, not the unary logits alone) is ignored; (2) Inkling embeds tokens as `embed_norm(embed_tokens(ids))` and its drafter is trained on those, so `attach_target` (called from the DFlash2 speculator's `load_draft_model`) hands the drafter the target's `embed_norm`; (3) Inkling drafters name the target's layer *visits* (`target_layer_ids` 5/23/41/48 of 48), so `eagle3_utils` skips DFlash's +1 shift for `inkling2*` targets. Each failure still serves, with low acceptance. Config-driven: inert for every other drafter/target. Upstream's pre-SM90 torch fallbacks are left out. Config `NVFP4_FP8KV_DFLASH2`. |
+| `thor-inkling2-adaptive-verify.patch` | — (port of runtimenoteslabs/home-ai-lab `make_b_policy_runner.py`, NOTICE §8; the idea from knapcio's Inkling-2-Mini SGLang recipe) | **Adaptive verify width for a candidate-sampling drafter (DFlash2), opt-in `MJOLNIR_ADAPTIVE_VERIFY=1`.** Three hooks in `v1/worker/gpu/model_runner.py`: (a) end of input prep — on a pure decode batch with K drafts per request, the verify rows past each request's live count L are OR-ed into `is_padding`, so Inkling's MoE routes them to no expert (`VLLM_MOE_SKIP_PADDING`) and reads no expert weights for them; (b) after `sample()` — `num_sampled` clamped to L, `num_rejected` raised by the same (exact: rows < L never attend later rows, rejection runs left to right); (c) after `propose()` — next step's L = 1 + the leading draft positions whose survival prod q_j under the DFlash2 walk's candidate scores stays ≥ θ (`MJOLNIR_ADAPTIVE_VERIFY_THETA0` 0.3 at T=0, `_THETA1` 0.1 otherwise). GPU-only, no host syncs. Inert without a candidate sampler (DSpark/MTP) and off unless the env is set; with `VLLM_MOE_SKIP_PADDING` off it logs one warning and stays off. GB10 (upstream author): +5.2–5.4 % c1, then +1.7–2.2 % at θ0 0.4→0.3. |
+| `thor-dflash-skip-target-draft-metadata.patch` | — (Thor-authored; reuses upstream's `no_attn_metadata_layer_names` path of `prefill_context_kv_only`) | **No target-step attention metadata for a DFlash-family drafter's layers, opt-in `MJOLNIR_SKIP_TARGET_DRAFT_METADATA=1`.** The target step built FlashInfer metadata for the drafter's layers (`model.layers.24–28` with DFlash2) that nothing reads: a DFlash/DFlash2/DSpark speculator builds its own (`_build_uniform_attn_metadata`, on its own builders) and stores context K/V through explicit slot mappings. That build's `seq_lens.cpu()` is a pageable DtoH that blocks until the previous draft graph ends, and the rest of the verify prep then runs with the GPU idle. The patch hands those layers to upstream's `no_attn_metadata_layer_names` (the path `prefill_context_kv_only` uses). Thor c1, DFlash2: draft-end → verify-start gap 1.42 → 0.06 ms, 69.5 → 71.3 tok/s (with the sconv patch), identical greedy output; CUDA-graph memory 0.92 → 0.62 GiB. Logs the skipped layers once. |
+| `thor-inkling-sconv-shared-seq-meta.patch` | — (Thor-authored) | **One sconv seq-metadata build per step instead of six, opt-in `MJOLNIR_SCONV_SHARED_SEQ_META=1`.** The six Inkling sconv metadata builders compute the same sequence metadata; they now share one buffer pair, filled once per metadata build (off with microbatching). ~0.19 ms of host time per step; invisible at c1 once the target-draft skip is in (the host is ahead of the GPU), kept for c2/c4. |
+| `thor-inkling2-prefill-cutedsl.patch` | — (Thor-authored; builds on the sm_110 CuTe-DSL MoE enablement of PR #79 and on vLLM's CuteDSL weight preparation in `flashinfer_fp4_moe.py`; FlashInfer's CuTe-DSL MoE kernels) | **Inkling 2 prefill experts on CuTe-DSL, opt-in `MJOLNIR_INKLING2_PREFILL_CUTEDSL=1`.** On Thor the NVFP4 routed experts (layers 0–19) run Humming (W4A16, `moe_sm90.HummingExperts`) at every batch size. Humming stays near the weight-read floor at decode, but at prefill it is 1.3–1.7× slower than FlashInfer's CuTe-DSL NVFP4 MoE (tcgen05, `sm_110a` through `fi-cutedsl-moe-sm110.patch`). `process_weights_after_loading` builds a second copy of each NVFP4 layer's experts in the CuTe-DSL layout from the packed checkpoint tensors, before Humming converts and frees them. No requantization: the element-interleaved `w13` is reordered to `[up; gate]` with 64-row groups, the block scales are swizzled into the MMA view, and alpha = `amax / denominator`. `Inkling2Experts.forward` sends eager batches of ≥ `MJOLNIR_INKLING2_PREFILL_CUTEDSL_MIN_TOKENS` (default 1024) tokens there; decode, CUDA-graph capture, `reduce=False` and `push` stay on Humming. `_MODE=w4a16` (default) keeps bf16 activations (today's numerics, 0.39 % vs fp32 against Humming's 0.46 %). `_MODE=w4a4` uses the checkpoint's per-token fouroversix activations (FlashInfer 4over6, e4m3_max 256, MAE): 14.6 % vs fp32 on random inputs, all of it activation quantization. The deterministic finalize (bf16 rows, fp32 FMA, rounded once) matches `combine`, and padding tokens (-1 ids) come out as exact zeros. Layer 3, eager: W4A16 1.34× / 1.52× / 1.60× vs Humming at 1024 / 2048 / 8192 tokens; W4A4 1.01× / 1.23× / 1.68×. Cost: +0.534 GiB per NVFP4 layer, **+10.7 GiB** in total, taken from the KV pool. sm_110 + TP1 only; MXFP8 layers 20–23 untouched; inert when off. |
+| `thor-inkling2-ll110tune.patch` | — (Thor-authored; tunes vLLM [#69168](https://github.com/vllm-project/vllm/pull/69168)'s low-M kernels, the run record's open item 3) | **sm_110 launch constants for the #69168 low-M GEMM trio.** Two lookup tables (by shape and row bucket), read only on sm_110; empty = today's constants. Filled from a Thor sweep (`sweep_dense.py`, ~3 min, two runs agreeing, ≥3 % to win): `wo_ud` BN64 BK64 w2 s3 0.95×, `ctrl_down_1` split 9 BK256 0.92×, `ctrl_up_1` 0.96×, `sconv_taps` 0.95×; both qkvr kernels stay stock (within noise). The dense projections already run at 87–96 % of the 270 GB/s weight-read floor (~20 ms/step at c1: target 10.1, drafter 3.1, two vocab heads 6.9), so the table buys ~0.19 ms/step c1 (inside the step noise). `MJOLNIR_INKLING2_NO_LL110_TABLE` (non-empty) ignores it; opt-in `MJOLNIR_INKLING2_LL110_M32` serves 17–32 rows on the tuned kernels instead of cuBLAS (~0.3 ms/step at c4). Re-sweep at each image bump. |
+| `thor-inkling2-fp8dense.patch` | — (Thor-authored; inspired by `capyctl/Inkling-2-Mini-NVFP4-FP8`'s fp8 attention projections, done vLLM-shape; the row-quantization scheme of `mjolnir.lmhead.quantize_rows`) | **FP8 weight-only (W8A16) dense projections for Inkling 2, opt-in `MJOLNIR_INKLING2_FP8_DENSE=1`.** qkvr (both call sites), wo_ud, the loop-controller stacks and the dynamic sconv taps become e4m3 weights with one fp32 scale per output row (amax/448), quantized in `process_weights_after_loading` before the KV-cache profile and graph capture; the bf16 copies are freed (641 MiB). `_ll_gemm_kernel` takes an optional scale pointer and dequantizes in registers (fp32 accumulate); fp8 q/k/v runs as three ll_gemm launches into one output (the fused `_qkv_bmm` turned compute-bound at fp8). Up to 32 rows on these kernels; prefill dequantizes to bf16 + cuBLAS. Own sm_110 table `_SM110_LL8` (stock PDL everywhere; escape `MJOLNIR_INKLING2_NO_FP8_TABLE`), independent of the ll110 table. Layer error 2.5–3.0 % rel. vs fp32 (today's bf16 path 0.17 %). Thor DFlash2 c1/c2/c4: 78.7 → 82.5 / 58.8 → 67.4 / 54.2 → 66.7 tok/s per stream (acceptance c1 3.26 → 2.99 tokens/step). Experts, router, embeddings, lm_head and the drafter untouched; weight reload/sleep-wake unsupported with the switch on. Accuracy to be measured (`bench accuracy`) before any config defaults it. |
+| `thor-async-sched-depth.patch` | [#64145](https://github.com/vllm-project/vllm/pull/64145) (post-pin 2026-11-19, cherry) | **`--async-scheduling-depth N`** — keeps N−1 scheduler steps in flight so the host round-trip (output processing, scheduling, input prep) hides under the GPU step; upstream +53% c1 tok/s with DSpark-7 (885→1359 across depth 2–6, TP8 GB300 — expect the low end at TP1). Runtime hunks only (+82/−22, tests stripped); flag-gated, default 2 = prior behavior. The inkling run's async-scheduling wash was the depth-2 arm — the untested region is 4–6. |
+| `thor-inkling2-fp8kv-sm110.patch` | — (Thor-authored) | **Unit-scale fp8 (E4M3) KV on sm_110.** The model's fp8 path is complete and arch-generic — the storage view (`_split_kv_cache`), the triton decode's `cvt.rn.f16x2.e4m3x2` PTX arm — but the dtype gate accepts `auto/bfloat16` off SM12x. Patch adds the family(110) arm, env-off `MJOLNIR_INKLING2_FP8KV=0`; config `NVFP4_FP8KV`. Motivation: the M0 profile — the decode window is attention-bound at depth (23.5% of the step at 128K, `_rel_attention` the top kernel) and fp8 halves the KV read. The tml FA4 path is same-dtype-asserted: the wrapper converts the fp8 cache on entry (no-op bf16). **Revived 2026-11-23**: the capacity regime — pool-bound at 2.12×/262K — flips the E4 step trade (~1.8× tokens for +15.7 %/step); the variant rebuilt on the 0.95-capacity base. |
+| `thor-inkling2-splitcap-sm110.patch` | — (Thor-authored) | **Decode split-budget on Thor.** `plan_decode_attention`'s `/8` denominator hands the 20-SM Thor 2 splits where an H100 gets 16; the ncu repro (`task/thor/inkling2-phase2/`) shows the kernel at 14.9% occupancy / 23.7% mem SOL on the verify shape. `/4` doubles the budget. A-candidate: kept only on a same-run-style profile win. |
+| `thor-mjolnir-attention-backend.patch` | — (Thor-authored) | **The `MJOLNIR` attention-backend name.** Adds `MJOLNIR = "mjolnir.backend.MjolnirAttentionBackend"` to `AttentionBackendEnum` (`v1/attention/backends/registry.py`), so `vllm serve <model> --attention-backend MJOLNIR` parses (the CLI resolves the name through the enum *before* plugins could add one — an `Enum` cannot grow at runtime) and `Attention.__init__`'s `AttentionBackendEnum[backend.get_name()]` round-trip works. The class itself comes from the `mjolnir-kernel` package, installed by the `Dockerfile`; its `vllm.general_plugins` entry point also maps `CUSTOM` to the same class, so a stock vLLM can use `--attention-backend CUSTOM`. Also makes **FlashAttention 4 the Mjolnir backend's default fallback** (its prefill/mixed-step backend) on sm_110 — see "The Mjolnir attention backend" below. The patch's fa_utils hunk also carries the stock sm_110 → FA4 `flash_attn_version` default for non-Mjolnir backends (see the inkling2 row). |
 | `thor-gdn-prefill-sm110.patch` | — (Thor-authored) | **RETIRED on 0.33.0 (2026-11-04, the c4 aggregate stagger — a Thor patch bisect isolated this pair; the spec-graph family and the kernel package were exonerated):** GDN **prefill** grant in `_resolve_gdn_prefill_backend()` (the fast FlashInfer kernel for the model's GDN layers) — probe-gated at import; see "Thor sm_110 gate probes". **Carried the 0.33 c4 stagger**: with the pair installed, requests 2–4's prefills slide ~5–7 s behind request 1 in mixed steps (benchy aggregate −30% at c4/8K); removing just this pair restores the 0.32 ordering (headfix3: aggregate 64.5–68.5 vs 0.32's 66.5, TTFT spread ~3.6 s = healthy). Stock GDN prefill serves correctly on 0.33 (kernelonly A/B: acc 3.59–3.63). Re-visit when the underlying mixed-step interaction is understood. |
-| `thor-fa4-fp8kv-sm110.patch` | — (Thor-authored) | **FA4 + FP8-KV** eligibility gate (probe-gated fam(110) OR-term in `flash_attn_supports_kv_cache_dtype`) + the FA4 arch assert widened to `(10, 11)` — **inert until a config selects FA4** (default stays FlashInfer); see "Thor sm_110 gate probes". |
-| `thor-fa4-hd256-fp8-sm110.patch` | — (Thor-authored) | hd256 **FP8-KV kernel + policy** patch (the "N-1" workstream — enable the FA4 hd256 kernel on sm_110, probe-gated, T11 canary in `kernel_test_sm110_gates.py`); the decode path is the 1CTA carve-out above. |
+| `thor-fa4-fp8kv-sm110.patch` | — (Thor-authored) | **FA4 + FP8-KV** eligibility gate (probe-gated fam(110) OR-term in `flash_attn_supports_kv_cache_dtype`) + the FA4 arch assert widened to `(10, 11)` — **head-size-blind since the 0.35.0rc0.dev nightly, where it also carries hd256+FP8** (the native `DescaleTensors` fwd landed; the hd256-specific patch retired) — **inert until a config selects FA4** (default stays FlashInfer); see "Thor sm_110 gate probes". |
+| `thor-fa4-hd256-fp8-sm110.patch` | — (Thor-authored) | **RETIRED at the 0.35.0rc0.dev nightly (native descales; see above).** hd256 **FP8-KV kernel + policy** patch (the "N-1" workstream — enable the FA4 hd256 kernel on sm_110, probe-gated, T11 canary in `kernel_test_sm110_gates.py`); the decode path is the 1CTA carve-out above. |
 | `thor-gdn-prefill-fi-sm110.patch` | — (FlashInfer) | **RETIRED on 0.33.0 together with `thor-gdn-prefill-sm110`** (the c4 aggregate stagger — the pair is the carrier; see that row). **FlashInfer-side** GDN prefill non-CP dispatch allowlist widened major 10 → (10, 11) so the SM100 CuTe-DSL kernel is reachable on sm_110 (behavior unchanged on other devices); see "Thor sm_110 GDN prefill enablement (flashinfer side)". |
 | `fi-fp6-kv-ampere-prefill.patch` | — (Mjolnir-authored, **FlashInfer-side**) | **Packed-fp6 (e2m3) KV direct-read for FlashInfer's Ampere (sm_80-family) FA2 prefill** — the scratchpad-free fp6 fallback: the produce stage stages 16 codes (12 bytes, partial-src cp.async) per smem slot and an in-place pass rewrites each slot to e4m3 (`code · s_channel`, per-(kv-head, channel) float scales via two new optional `maybe_{k,v}_fp6_scales` params), after which the tile is byte-identical to fp8 and **every** downstream path (per-fragment `vec_cast`, both tile shapes) runs unchanged. Inert unless the fp6 dtype string is requested; see "fp6 prefill direct-read (flashinfer side, sm_80/87)" below. **0.33.0 bump:** applies to FlashInfer 0.7.2.post1 (22/23 hunks verbatim; the one dropped hunk was a pure line-collapse in `jit/attention/modules.py`). |
-| `thor-sm110-mxfp4-moe-gate.patch` | [#62133](https://github.com/vllm-project/vllm/pull/62133) | **Fix OAI Triton MXFP4 MoE on SM110** (supersedes closed #61387). #58877 (in 0.32.0) widened the OAI-Triton device gate to `< (13, 0)`, admitting SM110 → `matmul_ogs` compile failure at engine init (upstream issue #61374). The final state keeps the device gate (TRITON opt-in) but: the GPT-OSS MXFP4 **selector** keeps **MARLIN** the default on SM110 (TRITON opt-in) and `_swizzle_mxfp4` applies the persistent + `epilogue_subtile=1` constraints on SM110 too. **#62133 merged 2026-10-27 (f03b704) but is NOT in the 0.33.0 release branch** (the device gate still admits SM110; the selector has no SM110 clause) — the patch applies and stays. Re-check at every bump; drop once a tracked release carries it. |
-| `thor-sm110-cutlass-fp4-moe-guard.patch` | [#62275](https://github.com/vllm-project/vllm/pull/62275) (open) | **Disable CUTLASS FP4 MoE backend on sm_110.** NVFP4 MoE auto-select picks `VLLM_CUTLASS` on Thor and faults in `profile_run` (TMA descriptor init); sm_110 is removed from `_supports_current_device`'s family allowlist so the fallback backend is chosen. Drop when upstream merges #62275 (still open as of the 0.33.0 bump). |
+| `thor-sm110-cutedsl-moe-gate.patch` | — (Thor-authored) | **Admit sm_110 to the CuTe DSL NVFP4 MoE.** `FlashInferCuteDSLExperts._supports_current_device` accepts device family 110 next to 100, so the NVFP4 MoE oracle can pick `FLASHINFER_CUTEDSL` for **activation-quantized (W4A4)** experts on Thor. W4A16 experts keep MARLIN (the CuTe DSL kernel needs FP4 activations). Pairs with the FlashInfer-side `fi-cutedsl-moe-sm110.patch`. Probe-gated: a no-op off sm_110. |
+| `fi-cutedsl-moe-sm110.patch` | — (Thor-authored, **FlashInfer-side**) | **RETIRED on 0.34 (the FI cute-dsl MoE restructure).** 0.34's moe_utils majors already include 11 and the grouped-GEMM wrappers moved to `fused_moe/cute_dsl/rubin/` with a hard `major != 10` gate — the patch's paths no longer exist; out of the 0.34 apply order. The W4A4-on-0.34 FI rework is a follow-up. Original: **FlashInfer half of the CuTe DSL MoE enablement.** The blockscaled contiguous grouped-GEMM wrappers (`…gather_grouped_gemm_act_fusion.py`, `…grouped_gemm_finalize_fusion.py`) accept major 11 (CuTe DSL compiles them for `sm_110a` natively), and the `moe_utils` JIT module (`moe_sort`/`unpermute`) builds for major 11. No behavior change on any other arch. |
+| `thor-qwen4-dense-model.patch` | Thor-authored (basis: the recovered Intel `fp8_dense.cpp` — Qwen4-27B is **dense**) | **Dense-decoder support for the qwen4_exp family.** v0.32.0 builds `Qwen4ExpSparseMoeBlock` for every layer and transformers rejects `num_experts <= 0`, so no dense Qwen4 checkpoint can load. The patch mirrors qwen3_next's own hybrid rule (`mlp_only_layers` + `(layer_idx + 1) % decoder_sparse_step`): a checkpoint that lists every layer in `mlp_only_layers` gets `Qwen3NextMLP` (`Qwen2MoeMLP`) with `config.intermediate_size`. The MTP drafter goes dense through the same layer class; `Qwen4ExpMixtureOfExperts` already handles zero MoE layers. **Inert** for every existing checkpoint (none set `mlp_only_layers` on qwen4_exp). See "Thor qwen4 dense decoder" below. |
+| `thor-qwen4-qsa-mjolnir.patch` | Thor-authored (kernel: `mjolnir.qsa_impl`) | **Probe-gated Mjolnir decode for the QSA layers** (`MJOLNIR_ATTN_QSA`). Wraps the stock impl — routes pure-decode steps through the tcgen05 scratch-gather (the measured 13.5×/11.7× path) and falls back to the stock Triton kernel for prefill/verify/mixed steps, bf16 caches, or anything else it does not own. The heavy logic ships in `mjolnir-kernel` (`src/mjolnir/mjolnir/qsa_impl.py`), not in the patch. INERT without the env var. |
+| `64739-safetensors-index-subdir.patch` | [#64739](https://github.com/vllm-project/vllm/pull/64739) (open) | **RETIRED at the 0.35.0rc0.dev nightly (base-covered; see above).** **Shards listed in an index subdirectory.** The default loader only globs the model root; FP4-Local keeps its 21 shards under `tensors/` (the index names `tensors/model-000NN-of-00021.safetensors`), so stock vLLM (0.33 and 0.34) finds no weights. With the index present, `_prepare_weights` and `filter_duplicate_safetensors_files` take the index's file list (paths outside the model folder raise); root-level checkpoints are unchanged. Lets the FP4-Local config load from the Hub id. Qwen3.8-Flash-Next stack, see below. |
+| `thor-qwen4-ple-disk.patch` | Thor-authored (layer: `mjolnir.qwen4exp.ple_disk`) | **GPU slot-pool cache + prefetch in front of vLLM's PLE disk table** (`--engram-config '{"disk_offload": true}'` + `MJOLNIR_PLE_DISK_CACHE_GB` > 0). `Qwen4ExpNGramEmbedding` builds `Qwen4ExpPLEDiskEmbedding` instead of upstream's `Qwen4ExpPLEDiskOffloadEmbedding`: zero-row placeholders, the weight loader records each table shard's file and offset from the loader's view (as upstream does), `bind_file_shards` opens a GPU CLOCK slot pool, each lookup reads only missed rows (parallel `pread`) on a prefetch thread, no per-step stream sync. One hunk in `nvidia/ngram_embedding.py` (the modules are imported only on that branch); INERT without `disk_offload` or with the cache at 0 (upstream's reader then runs unchanged). |
+| `thor-qwen4-draft-head.patch` | Thor-authored (logic: `mjolnir.qwen4exp.draft_head`) | **Reduced MTP draft vocabulary and 8-bit drafter.** With `MJOLNIR_DRAFT_VOCAB` (the same `draft_vocab.json` and loader as `mjolnir.lmhead`) `Qwen4ExpMTP` builds its own `draft_head` from those `lm_head` rows during the weight load and scores only them (`-inf` elsewhere; verification keeps the full vocabulary, so output is unchanged). `QWEN4EXP_DRAFT_HEAD_FP8` quantizes that head online, `QWEN4EXP_MTP_DENSE_FP8` the drafter's BF16 dense projections (stock online methods, `QWEN4EXP_FP8_FORMAT`, default 128x128 block FP8). `nvidia/mtp.py`; INERT without the env vars. |
+| `thor-qwen4-screened-head.patch` | backport of [#60566](https://github.com/vllm-project/vllm/pull/60566) (open; logic: `mjolnir.qwen4exp.screened_head`) | **Screened target lm_head** (`QWEN4EXP_LM_HEAD_SCREENED=1`): an FP8 copy of the head with a rigorous per-row error bound selects the rows that can be in the top k; only those get exact BF16-weight logits, the rest `-inf`. Used for greedy / `top_k <= QWEN4EXP_LM_HEAD_SCREEN_K` (32) batches without logprobs, penalties or other logits processors; every other batch takes the full head. `nvidia/model.py` (`compute_logits`, `load_weights`) + wrappers on `GPUModelRunner.sample` / `Sampler.add_request` installed at load; INERT without the env var. |
+| `thor-qwen4-qsa-fp6.patch` | Thor-authored (the packed-e2m3 KV path; sentinel `THOR_QWEN4_QSA_FP6`) | **The packed-e2m3 main KV cache for the QSA layers** (`kv_cache_dtype == "fp6_e2m3"` branch in the QSA attention's cache write/read): the fp6 kernel-family storage on the qwen4-exp sparse-attention stacks. Registered in `apply_patches.py`, two sentinels in `verify_patches.py`; documented here per the final-CR completeness pass (I4). The qwen4_exp-specific inventory lives in `PATCHES-qwen38-flash-next.md`. |
+| `thor-qwen4-side-fp8.patch` | Thor-authored (logic: `mjolnir.qwen4exp.side_fp8`) | **Online FP8 side layers** for `nvidia/Qwen3.8-Flash-Next-NVFP4` (ModelOpt MIXED_PRECISION, side layers BF16). `QWEN4EXP_SIDE_FP8=1` composes vLLM's stock `OnlineQuantizationConfig` onto the target's quant config for GDN in/out, QSA qkv/o/indexer and shared-expert projections (a no-op when the checkpoint already quantizes them, e.g. FP4-Local's MXFP8); `QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj` keeps only the QSA indexer BF16, which vLLM 0.34's own fusion rule then leaves unfused. `nvidia/model.py`; INERT without the env var. |
+| `thor-qwen4-hc-fp8.patch` | Thor-authored (logic: `mjolnir.qwen4exp.hc_fp8`) | **Online 8-bit hyperconnection GEMMs** (`QWEN4EXP_HC_FP8=1`, C2): the target's `GatedResidual` down(+inject) / up projections and the final mixer (194 BF16 matrices in both checkpoints, built with `quant_config=None`) take stock online methods (`QWEN4EXP_HC_FP8_FORMAT`, default `fp8_per_block,mxfp8`, the only pair whose kernels accept both shapes); the pad rows load as zeros, a converted down layer runs Linear + `hc_silu` instead of the fused BF16 CuTe DSL kernel, a converted up layer skips 0.34's fused SM100 `hc_up_gate_mix`. Drafter mixers stay BF16. `nvidia/hyperconnection.py` + one `nvidia/model.py` log hunk; INERT without the env var. |
+| `thor-draft-full-cg-piecewise.patch` | Thor-authored | **FULL CUDA graphs for draft decodes under a PIECEWISE target** (`MJOLNIR_SPEC_STEP_DRAFT_FULL_CG=1`). vLLM gives the autoregressive draft decode manager `NONE` unless the target mode has a FULL decode mode, so with a PIECEWISE target every draft pass after the first runs eagerly op by op. The gate grants `FULL_DECODE_ONLY` when the draft's attention supports at least `UNIFORM_SINGLE_TOKEN_DECODE`; capture, dispatch and replay are the stock FULL path. `autoregressive/speculator.py` (the 0.34 AR base class: every autoregressive drafter, MTP included); INERT without the env var. |
+| `thor-mxfp8-tactic-sm110.patch` | Thor-authored | **FlashInfer CUTLASS MXFP8 tactic pin by M bucket** (`MJOLNIR_MXFP8_TACTIC="<max_m>:<tactic>[,…]"`, C3). With autotune off, `mm_mxfp8(backend="cutlass")` runs tactic 0 (tile 128×128×256, cluster 4×2×1), which leaves Thor's bandwidth unused at decode M; the switch registers a custom op that runs FlashInfer's own CUTLASS MXFP8 runner with the pinned tactic for M up to the bucket and the stock call above it. Every tactic is bit-identical. `kernels/linear/mxfp8/flashinfer.py`; INERT (op not even registered) without the env var. |
 
 ## Why "hand-adapted" and not the raw diff
 
@@ -128,6 +201,13 @@ sm_110 actually uses.
     passes `need_eager = is_profile or _thor_draft_cg_gate_wants_eager(num_reqs)`
     — below the threshold the existing `NONE`-descriptor eager path runs;
   - four one-shot `logger.info` lines (state / eager / cudagraph / error).
+- **thor CuTe DSL MoE** (Thor-authored): vLLM
+  `model_executor/layers/fused_moe/experts/flashinfer_cutedsl_moe.py`
+  (`_supports_current_device`: family 100 **or** 110); FlashInfer
+  `fused_moe/cute_dsl/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py`
+  and `…grouped_gemm_finalize_fusion.py` (capability check `major not in
+  (10, 11)`), `jit/moe_utils.py` (`supported_major_versions=[9, 10, 11]`).
+  One line each, sentinel `THOR_SM110_CUTEDSL_MOE` on every changed line.
 
 ## Verifying a new nightly before re-adapting
 
@@ -512,16 +592,75 @@ speed after #4769. The fp6 path is the same machinery with a different unpack.
 per tile. **Fragility:** the per-j gmem scalars and the j-loop bound are the
 bump-fragile parts — re-derive `upcast_size` and the fp4/fp8 scalars from the
 new base's `produce_kv` before re-adapting. **Validation status: patch
-applies to FlashInfer 0.7.2.post1 (0.33.0 base, 2026-11-03) — the headers
+applies to FlashInfer 0.7.3 (0.34.0 base, 2026-11-16 —
+`vec_dtypes/cp_async/permuted_smem/jit utils` are byte-identical
+0.7.2.post1→0.7.3; `prefill.cuh` churned but every hunk lands) — the headers
 + the fp6 expand instantiation compile for sm_87 (nvcc, CPU-side; the
 `fp6-expand` image canary is bit-exact on Thor); runtime prefill canary +
-the vLLM-side `MJOLNIR_ATTN_FP6_DIRECT` wiring are pending.**
+the vLLM-side `MJOLNIR_ATTN_FP6_DIRECT` wiring are pending. The Python
+side needed a re-anchor for 0.7.3 (2026-11-17): the 0.32-era
+`_validate_workspace`/single-prefill-list hunks sat on pre-token-head-sf
+text, so the whole `jit/attention/modules.py` section is regenerated against
+the wheel (net diff; the dropped hunks were line-collapses) and
+`apply_patches.py` patches with `--fuzz=3` (one `prefill.py` context needs
+it). Clean-room: fresh-wheel apply 0 FAILED, full sentinel set green, all
+four Python files parse. The first device gate then caught a real one the
+sentinels cannot see: 0.7.3 grew `*_scale_smem_ptr` trailing args on the
+plain `compute_qk`/`compute_sfm_v` calls, which broke the V-hunk's context
+match and let `--fuzz` slide the insertion into the `USE_SINGLE_PREFILL…`
+branch (dead def, `warp_vo_base` unqualified). The whole `prefill.cuh`
+section is likewise regenerated against the wheel: fp6 arms mirrored onto
+the 0.7.3 else-shape (scale args included, per the "stock path unchanged"
+intent), the misplaced `vosplit` back in its own branch, fp6 last in the
+chain — fp6-expand canary bit-exact 4/4 heads on Thor.**
 
 **Sentinel:** `verify_patches.py` checks the fp6 struct in `vec_dtypes.cuh`,
 the partial-src loader in `cp_async.cuh`, and — the "used, not just defined"
 sentinel — the `expand_fp6_tile_to_fp8<KTraits, KTraits::HEAD_DIM_QK>` call
-site in `prefill.cuh` (a partial apply that lands the helper without the
+site in `prefill.cuh` (a partial apply lands the helper without the
 compute-side call would compile and silently no-op).
+
+## The 0.34 fp6 fallback regression — root-caused: vLLM #63232 (2026-11-17)
+
+**The change: vLLM [`23b898419` — "FA4: pass no FP8 descale for a unit
+per-tensor scale" (#63232)]**, new in 0.34. It makes
+`FlashAttentionImpl._descale` return **None** instead of a ones tensor when
+the layer scale is scalar-1 — and the cute interface's `DescaleTensors`
+handling of that None is incomplete on the path we ride:
+
+- the interface **packs the present descales positionally** (its own comment:
+  values "cannot shift … and silently corrupt QK/PV scaling");
+- the missing-slot materialization exists **only in the SM90
+  `fp8_kv_dequant` branch** — the `is_fp8` path (sm_100/**110**, every FA4
+  fallback call) passes Nones straight through;
+- our fp6 fallback hands it `q_descale=None` (scalar-1 `_q_scale`) plus
+  per-head K/V tensors ⇒ **the K/V descales land in the wrong slots** ⇒
+  corrupted attention ⇒ the smoke's period-1 token loops
+  (`authority authority…`, `.def.def.def…`) on every page size, graphs and
+  eager alike. 0.33 always passed real tensors: no shift, green.
+
+**Proven by staged revert on the 0.34 image (FA4 fallback forced):**
+the whole-`vllm_flash_attn` 0.33 package over 0.34 → still red (package
+exonerated; the CuTe kernels are unchanged 0.33→0.34); the `_descale` hunk
+alone reverted to `scale.expand(shape)` → **8/8 near-ties**; the
+`canonicalize_singleton_dim_strides` rider kept with only the None branch
+dropped → **8/8** — the None is the bug, the stride walk innocent.
+
+**The fix (ours): `MjolnirImpl._descale` overrides the base with the 0.33
+semantics (always a real expanded tensor) — FA4 stays the fallback, no image
+env, the fp8 legs untouched. The upstream-shaped fix (materialize missing
+descale slots in the `is_fp8` branch too) is the candidate vLLM PR.**
+
+**The upstream candidate, concretely** (`vllm/vllm_flash_attn/cute/
+interface.py`, extend the existing materialization to both paths):
+
+```python
+-if fp8_kv_dequant and any(t is None for t in (q_descale, k_descale, v_descale)):
++if any(t is None for t in (q_descale, k_descale, v_descale)) and (
++        fp8_kv_dequant or is_fp8):
+     # DescaleTensors' MLIR reconstruction packs present values positionally.
+     # ... (unchanged)
+```
 
 ## The Mjolnir attention backend — `patches/thor-mjolnir-attention-backend.patch`
 
@@ -551,7 +690,7 @@ the layer; if they fail, the backend logs it and falls back to FlashInfer.
 An explicit `flash_attn_version` always wins; nothing changes off sm_110 or
 for any other backend.
 
-**Apply to a vLLM 0.33.0 checkout** (after the FA4 patches, which also touch
+**Apply to a vLLM 0.34.0 checkout** (after the FA4 patches, which also touch
 `fa_utils.py`): `git apply docker/vllm-thor/patches/thor-mjolnir-attention-backend.patch`
 (paths are `vllm/...`; `apply_patches.py` applies it to the installed package
 with `patch -p1 --forward`). **Sentinel:** `verify_patches.py` checks the
@@ -565,14 +704,17 @@ members before `CUSTOM` (a new upstream member there moves one line); the
 `flash_attn_version` override in `get_flash_attn_version()`, so it is
 re-generated whenever those patches are.
 
-## Thor MoE backend gates on sm_110 (2026-10-22)
+## Thor MoE backend gates on sm_110 — RETIRED at the 0.34.0 bump (2026-11-16)
 
-Two upstream fixes, hand-adapted onto v0.32.0 (still applying on 0.33.0) —
-both prevent faults when an
-NVFP4/MXFP4 MoE model is served on Thor. Files are disjoint from every
-other patch, so their `PATCH_ORDER` position is immaterial. (A third, the
-split top-p sampler fix #58231, retired at the 0.33.0 bump — it is in the
-base.)
+Both fixes are in the v0.34.0 base (verified on the pristine tag): the
+GPT-OSS MXFP4 selector carries the SM110 clause (`oracle/mxfp4.py`, "Jetson
+Thor (SM110): MARLIN stays the default") with the `_swizzle_mxfp4`
+persistent + `epilogue_subtile=1` constraints on families (100, 110, 120)
+(#62133), and `CutlassMoEMethod._supports_current_device` allows exactly
+families (100, 120) with the "SM110 excluded: grouped NVFP4 kernel is
+sm100-only" comment (#62275). The patch files and their `PATCH_ORDER` /
+`verify_patches` entries are gone; git history has the last applied state
+(`v0.33.0`-era).
 
 - **`thor-sm110-mxfp4-moe-gate.patch`** —
   [#62133](https://github.com/vllm-project/vllm/pull/62133) "Fix OAI Triton
@@ -602,46 +744,284 @@ the `for family in (100, 110, 120)` widening (`mxfp4_utils.py`);
 `THOR_SM110_CUTLASS_FP4_GUARD` + the collapsed single-line condition +
 an absence guard on `is_device_capability_family(110)` in `cutlass_moe.py`.
 
-**0.33.0 bump status:** #62133 merged upstream (2026-10-27, f03b704) but is
-**not in the 0.33.0 release branch** — the device gate still admits SM110
-and the selector has no SM110 clause, so the patch applies verbatim and
-stays until a tracked release carries the fix. #62275 is still open
-upstream; its patch applies at offset. The split top-p fix #58231 (merged
-2026-10-19) IS in 0.33.0 — its patch retired (the base's
-`_topp_sb_mask_kernel` predicate is byte-identical to ours). Verified on a
-pristine `vllm/vllm-openai:v0.33.0` tree: full stack applies, all fixes
-verify (no GPU).
+**0.34.0 bump status:** both patches are RETIRED — #62133 and #62275 are
+in the v0.34.0 tag (the selector's SM110 clause and the
+`(100, 120)`-only `_supports_current_device`, both verified on the pristine
+tag). The 0.33.0-era record: #62133 merged upstream 2026-10-27 but was not
+in the 0.33.0 release branch; #62275 was still open. The split top-p fix
+#58231 retired earlier (0.33.0 base). Verified on a pristine
+`vllm/vllm-openai:v0.33.0` tree back then: full stack applied, all fixes
+verified (no GPU); the 0.34 equivalent gate is the 2026-11-16 no-GPU run
+recorded at the top.
 
-## Open upstream watch list (assessed 2026-11-03, base v0.33.0)
+## Thor CuTe DSL NVFP4 MoE on sm_110 — `patches/thor-sm110-cutedsl-moe-gate.patch` + `patches/fi-cutedsl-moe-sm110.patch` (2026-11-16)
+
+**0.34 status: the vLLM-side gate below is in the apply order and verified; the
+FlashInfer half is RETIRED (0.34 restructured the cute-dsl MoE — see the row)
+and the W4A4-on-0.34 FI rework is a follow-up. The 0.33-era record:**
+FlashInfer 0.7.2.post1's CuTe DSL NVFP4 MoE (fused gather/act FC1, fused
+finalize FC2) is written for SM100 and gated on `major == 10`, but CuTe DSL
+4.8 targets `sm_110a` natively: with the four one-line gates lifted it
+compiles and runs on Thor, matching a float reference (T12 below).
+The kernel is selected only for **W4A4** (activation-quantized) NVFP4
+experts; W4A16 experts stay on MARLIN. Note: with the gate open, a natively
+W4A4 NVFP4 MoE checkpoint on sm_110 now auto-selects FLASHINFER_CUTEDSL
+(second in vLLM 0.33's NVFP4 MoE order) without any switch, and pays the
+first-use `moe_utils` JIT below.
+
+**Opt-in for W4A16 checkpoints: `MJOLNIR_NVFP4_MOE_W4A4=1`** (`mjolnir/moew4a4.py`,
+installed from the plugin entry point; no vLLM file patch). ModelOpt exports
+calibrated per-expert `input_scale` tensors even for experts it declares
+`W4A16_NVFP4` (`nvidia/Qwen3.6-35B-A3B-NVFP4`: its `config_groups` record 4-bit
+input activations for them). The switch serves those routed experts as NVFP4
+(W4A4) with the checkpoint's own scales; linear layers, shared experts and the
+lm_head keep their declared algorithm. The input scales are created NaN and
+the load refuses if any is still NaN, so a checkpoint without them fails at
+startup. Config: `configs/nvidia/Qwen3.6-35B-A3B/NVFP4_MJOLNIR_W4A4` (YAML
+identical to `NVFP4_MJOLNIR`, the switch in its `.env`).
+
+**Measured** (Thor, 2026-11-16, `mjolnir bench perf`, c1, pp2048/tg128,
+6 runs + 1 warmup per cell, gated; two runs 2 h apart: `NVFP4_MJOLNIR` on the
+image without the patches, `NVFP4_MJOLNIR_W4A4` on the image with them). The
+two `history.jsonl` records are held for a follow-up PR (they would pair with
+the v0.31 official 35B baseline in the e2e tables); raw in
+`staging/perf-20261116T180418Z` and `staging/perf-20261116T200607Z`.
+
+| depth | TTFT ms, W4A16 (MARLIN) | TTFT ms, W4A4 (CuTe DSL) | decode t/s, W4A16 | decode t/s, W4A4 |
+|---|---|---|---|---|
+| 0 | 510 | 534 | 127.5 ± 8.0 | 136.8 ± 16.7 |
+| 8K | 1937 | **1223** (−37 %) | 145.1 ± 7.1 | 142.6 ± 8.3 |
+| 32K | 6743 | **4377** (−35 %) | 142.4 ± 5.4 | 141.3 ± 11.7 |
+| 128K | 31096 | **22371** (−28 %) | 101.9 ± 5.6 | 110.0 ± 9.3 |
+
+TTFT −37 % / −35 % / −28 % at 8K / 32K / 128K (1.58 / 1.54 / 1.39× time
+ratio); decode unchanged within the MTP spread.
+`mjolnir bench accuracy` (tool-eval-bench b60e2f00, `--trials 2`, both legs on the
+patched image, run `20261116-205937`): tool calls 90.2 (W4A16) vs 90.9 (W4A4),
+Hard Mode 74.1 vs 78.6 — level within the trial spread (the W4A16 leg had
+TC-45 excluded in one trial).
+
+**Canary:** `kernel_test_sm110_gates.py` T12 asserts the gate on sm_110 and runs a
+small synthetic NVFP4 MoE layer (8 experts, top-2, 48 tokens, H 2560 / I 640)
+through the server's FLASHINFER_CUTEDSL preparation path against a float
+reference: on Thor rel L2 0.0024 (bound 0.05), min token cosine 1.00000.
+`verify vllm` on the patched image: 39/39 (the graph smoke needed one retry for
+the known 0.33 startup memory assert, on its FLASHINFER leg).
+
+**First use:** `moe_utils` has no prebuilt `sm_110a` build in
+`flashinfer_jit_cache`; it JIT-compiles once (~9 min on 3 CPUs) into the
+mounted FlashInfer cache and is reused afterwards. The CuTe DSL kernels
+themselves JIT in ~1 s each.
+
+**Drop when** FlashInfer's CuTe DSL MoE wrappers and `moe_utils` admit SM110
+and vLLM's `FlashInferCuteDSLExperts` gate includes family 110. FlashInfer
+v0.7.4 / main already list major 11 in `jit/moe_utils.py`
+(`supported_major_versions=[8, 9, 10, 11, 12]`): that hunk retires at the next
+FlashInfer bump; the two wrapper checks (`major != 10`) and vLLM main's
+family-100 gate still need it.
+
+## Thor qwen4 dense decoder — `patches/thor-qwen4-dense-model.patch` (2026-10-31)
+
+**What:** dense-decoder support for the `qwen4_exp` family, so the confirmed
+**Qwen4-27B dense** shape can serve on the image the day weights land. Basis:
+the recovered Intel `fp8_dense.cpp` ("Dense Qwen4 TP2 decode") and the
+`qwen4_exp` family code in v0.32.0 — full evidence chain in
+`task/research/qwen4-27b-upstream-prep/` (private).
+
+- **The blocker:** `Qwen4ExpDecoderLayer` builds `Qwen4ExpSparseMoeBlock`
+  unconditionally, and transformers' `Qwen4ExpTextConfig.__post_init__`
+  rejects `num_experts <= 0` — no dense checkpoint can load. Upstream has no
+  dense decoder for the family (checked 2026-10-30).
+- **The fix:** `mlp_only_layers` + `(layer_idx + 1) % decoder_sparse_step` —
+  qwen3_next's own hybrid rule, verbatim. A dense checkpoint ships
+  `num_experts > 0` (satisfying the validation) and lists **every layer** in
+  `mlp_only_layers`; every `mlp` becomes `Qwen3NextMLP` (the `Qwen2MoeMLP`
+  alias — `gate_up_proj`/`down_proj`, the tensor names a dense checkpoint
+  carries) with `config.intermediate_size` (leak: 14336). Asserts fire with a
+  clear message if a "dense" config forgets either field.
+- **What rides along for free:** the MTP drafter builds its layer through the
+  same `Qwen4ExpDecoderLayer` (dense drafter); `Qwen4ExpMixtureOfExperts.
+  set_moe_parameters` already returns zero counts when no layer matches;
+  `is_model_fused_shared_expert_compatible` returns False; `load_weights`'
+  `maybe_fuse_shared_experts` is `getattr`-defaulted.
+- **Probe-gated, not sm_110-gated:** the branch is config-driven on every
+  platform, and **inert** for every existing checkpoint — none set
+  `mlp_only_layers` on a `qwen4_exp` config, so `is_moe_layer` stays True
+  everywhere and the built model is byte-identical to stock. Other model
+  families never import this file.
+- **Not sufficient if** the released 27B arrives under a **new model_type**
+  (a dense `qwen4` config class + architectures string): that also needs a
+  config-class mapping and a registry entry — release-day work, checklist in
+  the research dir. The QSA layers (indexer cache, budget 2048) come from the
+  family code unchanged; the Mjolnir kernel side is `MJOLNIR_ATTN_QSA`
+  (`mjolnir/arch/thor/qsa.py`, `mjolnir verify qsa`).
+
+## Thor qwen4 topk sm110 — `patches/thor-qwen4-topk-sm110.patch` — RETIRED at the 0.34.0 bump
+
+**Retired 2026-11-16: #56102 is in the v0.34.0 base** — `qsa_indexer.py`'s
+`use_cooperative_topk` carries `not
+current_platform.is_device_capability_family(110)` (next to the existing
+120 term), exactly this patch's one-line gate; the dispatch falls through
+to `persistent_topk` upstream. The historical record below stands; the
+0.34 note on `persistent_topk`-on-sm_110 validation is unchanged (still
+device-untested — the first 0.34 smoke covers it).
+
+**What (historical):** the sparse-indexer decode top-k (`qsa_indexer._topk`) must not
+select `cooperative_topk` on sm_110 — the gate gains a
+`not is_device_capability_family(110)` term, so the Thor dispatch falls
+through to `persistent_topk`. One hunk in
+`models/qwen4_exp/nvidia/ops/qsa_indexer.py`; **inert on every other arch**
+(the gate's existing terms are untouched).
+
+- **Device-proven 2026-10-31** (the fixture serve-smoke, rooster step 5):
+  the dense qwen4_exp fixture **loads and prefills** on Thor, then the
+  first decode top-k dies with
+  `RuntimeError: launch_cooperative_cluster, /workspace/csrc/cooperative_topk.cu:48,
+  ... cluster misconfiguration` → `EngineDeadError` — fatal, no fallback
+  (`auto` = cooperative → persistent → per_row, but a launch *error* isn't
+  a constraint probe). Stock Qwen4 QSA decode is **broken on Thor**.
+- **Upstream precedent, same failure class:** SM120 report
+  [#47266](https://github.com/vllm-project/vllm/issues/47266) Issue 8
+  ("cluster launch rejected on SM120") — its fix excludes the family from
+  `use_cooperative_topk`; the 0.32.0 gate already carries the family-120
+  exclusion, just not 110. Two open upstream PRs are exactly this fix:
+  [#56084](https://github.com/vllm-project/vllm/pull/56084) (fixes #56083)
+  and [#56102](https://github.com/vllm-project/vllm/pull/56102) — which
+  pins the **mechanism**: the cooperative kernel requests a 16-block
+  cluster, Thor's max cluster dimension is 8 (structural; an attribute set
+  would not help). Retire this patch at the bump that lands either.
+- **Open validation (next window):** `persistent_topk` on sm_110 is
+  unmeasured — the smoke re-run with the patched image is the first test
+  (then `per_row`/`flashinfer`/`torch` as fallbacks if it also trips;
+  `torch` is the guaranteed reference). **VALIDATED 2026-10-31:** the
+  patched image serves the fixture end-to-end — greedy decode deterministic
+  and finite through all QSA layers, zero errors; this was also the first
+  execution of the stock Triton QSA decode attention on sm_110.
+
+## Thor qwen4 qsa mjolnir — `patches/thor-qwen4-qsa-mjolnir.patch` (2026-10-31; re-anchored on 0.34.0)
+
+**0.34.0 re-anchor (2026-11-16).** The qwen4_exp QSA stack was reworked
+upstream and the patch + the kernel side (`mjolnir/qsa_impl.py`) were
+ported to the new API:
+
+- the stock impl is renamed `Qwen4ExpQSAFlashAttentionImpl` →
+  **`Qwen4ExpQSAImpl`** (still `models/qwen4_exp/nvidia/qsa.py`) and its
+  ctor slimmed to `(num_heads, head_size, scale, num_kv_heads,
+  kv_cache_dtype)` — alibi/window/sink/AttentionType moved into the layer;
+- **`forward_qsa` is gone**: the impl entry is now
+  `forward(layer, query, kv_cache, attn_metadata, output, *,
+  token_to_req, use_prefill_config, output_gate)` (keyword-only, no
+  key/value, no per-call output-scale args — the fused-output quantization
+  reads `layer._k_scale_float` internally). `build_impl_class`'s subclass
+  override follows the same signature and every fallback routes through
+  `super().forward(..., token_to_req=..., use_prefill_config=...,
+  output_gate=...)`;
+- **the main QSA metadata is slim** (`num_actual_tokens`, `max_query_len`,
+  `block_table`, `slot_mapping`) — the per-request `seq_lens` moved onto
+  the indexer's side metadata (`QSAIndexerMetadata`). The kernel's host
+  side fetches it through the forward context under
+  `layer.indexer.raw_key_cache.prefix` (the same key the owner layer uses
+  in `_run_qsa`) via the new `qsa_impl._indexer_metadata()`; any surprise
+  there degrades to the stock path;
+- the patch itself shrinks to three hunks (the `init_logger` import, the
+  module logger, the probe-gated impl swap after the stock
+  `self.impl = Qwen4ExpQSAImpl(...)` assignment) — the 0.33-era cosmetic
+  reflow hunks are dropped;
+- **not yet device-run**: the 0.32-era smoke (dense fixture load, decode
+  through all QSA layers) remains the device evidence; the 0.34 path needs
+  the same smoke once the image exists.
+
+**What (0.33-era record):** `MJOLNIR_ATTN_QSA` swaps `Qwen4ExpQSAAttention`'s impl for
+`mjolnir.qsa_impl.Qwen4ExpQSAMjolnirImpl` — a subclass of the stock impl
+whose `forward_qsa` routes **pure-decode steps** (one query token per
+request) through the tcgen05 scratch-gather: packed selection → per-request
+block ids → `scratch_plan` → one fused Triton gather per K/V → the dense
+kernel on `effective_seq_lens` plans → sigmoid output gate applied
+host-side (the stock Triton kernel folds it; the dense kernel doesn't).
+
+- **Fallbacks are the contract:** prefill/verify/mixed batches (per-row
+  selections), bf16 caches, unsupported page sizes, or any surprise falls
+  back to the stock Triton path — with a one-line reason printed once per
+  reason (`MJOLNIR QSA decode: stock path (...)`), and the live path
+  announces itself once (`MJOLNIR QSA decode: scratch-gather active ...`).
+- **Shared state:** the runner + scratch workspace are keyed by geometry
+  and shared across all QSA layers of a model (plan→run stays adjacent
+  within one layer's forward; layers run sequentially per step).
+- **Eager only in v1:** the selection→plan work syncs; graph capture rides
+  on the P2 in-loader gather. Verify-batch (MTP) support needs per-row
+  scratch plans or a shared superset selection — deferred with the e2e
+  tests.
+- **Inert without the env var**; the try/except in the patch keeps stock
+  even when the kernel package is absent.
+
+**Sentinel:** `verify_patches.py` checks `THOR_QWEN4_QSA_MJOLNIR` in
+`models/qwen4_exp/nvidia/qsa.py` (plus `THOR_QWEN4_DENSE` in `model.py` and
+`THOR_QWEN4_TOPK_SM110` in `ops/qsa_indexer.py`). **Validated against the
+pristine v0.33.0 tree (2026-11-11, no GPU):** all three patches apply clean
+(`git apply --check`) and the patched sources compile; the two 0.33 drifts
+are folded in — the dtype-check tuple gained `torch.uint8` (sub-sm_89
+byte-decode; hunk re-anchored) and the fused-writer gate gained the sm_89
+guard (our cosmetic one-liner hunk dropped, upstream's form kept). **Not
+yet run:** a server smoke on the 0.33 image — the 0.32 one (dense fixture
+load + prefill + deterministic decode through all QSA layers) remains the
+device evidence.
+
+## Qwen3.8-Flash-Next (qwen4_exp) serving stack (2026-11-17)
+
+The sections for the Qwen3.8-Flash-Next patches (what each does, its switch, the
+measured effect and when to drop it) live in
+[PATCHES-qwen38-flash-next.md](PATCHES-qwen38-flash-next.md).
+
+## Open upstream watch list (re-assessed 2026-11-16, base v0.34.0 = `62d4bc3c7`)
 
 Status of every open PR relevant to Thor — what to pre-patch (nothing),
 what to take at a future bump (both images inherit it, so the e2e attention
 delta stays the only variable), and what to keep out of the image on
 purpose:
 
-- **Already carried here:** #62275 (the cutlass-fp4-moe-guard patch —
-  essential for the Qwen3.6-35B-A3B NVFP4 MoE).
-- **Retired at this bump (in the base):** #54165's substance (its gating
-  half landed as #54163's `needs_eagle_block_drop()` and the 0.33.0
-  scheduler keys the mamba backoff + trailing-block drop on the gated
-  flag; #61589's lookahead hashes remove the MTP drop where prefix caching
-  can prove the boundary token), #55519 (the false-positive warning is
-  gone), #58231 (the probability-space split top-p pivot).
-- **Merged upstream but NOT in 0.33.0 — re-check every bump:**
-  #62133 (the mxfp4-moe-gate patch still applies and stays).
+- **Retired at this bump (in the 0.34.0 base):** #62133 + #62275 (both
+  sm_110 MoE gates), #56102 (the cooperative-topk sm_110 exclusion — the
+  `qwen4-topk` patch), #49652's substance (the 0.34 speculator rework
+  pins draft-decode graph shapes explicitly), #65050 (CuteDSL GDN prefill
+  on SM110 — the selector + the fewer-SMs grid clamp are upstream; our
+  retired gdn pair stays retired, and the c4-stagger re-test now has a
+  third path: the in-tree CuTeDSL one, still FLA by default).
+- **Still open, carry here:** #50885 (the FI-native uniform-multi-token
+  FULL grant — our longest-lived patch, unchanged on 0.34) and #56289
+  (closed unmerged: the `get_cudagraph_support` head-count mismatch that
+  kills draft cudagraphs — our dspark/cg-gate pair is the working
+  alternative).
 - **Take at a future bump, not before:** #53337/#44590 (Thor-tuned Triton
-  `selective_state_update` — our image serves the hybrid model on the fused
-  CUDA GDN decode kernel, so one-sided adoption would change nothing for our
-  configs while contaminating the e2e comparison) and #60566 (screened
-  lm_head — MRV2, explicitly targets Thor, +7.7% greedy on Thor-class hw,
-  but a moving target, mutually exclusive with `MJOLNIR_LM_HEAD=fp8`
-  (a quantized head raises at load), and default-on would inflate our e2e;
-  benchmark it against LMH8 at bump time instead).
+  `selective_state_update` — still open; our image serves the hybrid model
+  on the fused CUDA GDN decode kernel, so one-sided adoption would change
+  nothing for our configs while contaminating the e2e comparison) and
+  #60566 (screened lm_head — MRV2, explicitly targets Thor, +7.7% greedy
+  on Thor-class hw, still open; mutually exclusive with
+  `MJOLNIR_LM_HEAD=fp8` (a quantized head raises at load), and default-on
+  would inflate our e2e; benchmark it against LMH8 at bump time).
+- **Post-0.34-cut merges to watch for the next bump:** #67571 (merged
+  2026-11-16, [MRV2][Spec Decode] cap dummy-run requests by their draft
+  slots — touches the MTP dummy-batch path our spec legs exercise) and the
+  GDN perf pair already in 0.34 (#65874 fused-GDN-MTP DSpark K=8 idle-SMs,
+  #66064 prefill state gather/scatter fuse — base-side, both images
+  inherit).
 - **Keep out on purpose:** #55366 (SM110 FA4 auto-selection — changes the
   stock default our official-image baselines must reflect; add a new
-  official leg when it lands), #56084/#56102 (cooperative-topk — QSA-model
-  path, not our models), #53520 (prompt_logprobs corruption — V1-runner
+  official leg when it lands), #53520 (prompt_logprobs corruption — V1-runner
   only; our image runs MRV2 and no bench reads prompt_logprobs),
   #54705 (fp8-KV scales — SM100-scoped; our kernel owns sm_110 fp8-KV),
   #53383 (ROCm), #58868 (mmap fault-in — startup-time only).
-- **Closed unmerged — our patches stay:** #50885, #49652, #56289.
+- **FlashInfer side:** the GDN-prefill FI-kernel pair (flashinfer#7827 +
+  the vLLM selector follow-up) remains open upstream — 0.35 at the
+  earliest; our retired `thor-gdn-prefill-fi-sm110.patch` is the
+  stopgap (re-verify against whatever FI ships then).
+- **Post-tag drift = the 0.35 re-anchor list** (main @ 2026-11-16, 618
+  commits past `62d4bc3c7`): `v1/attention/backends/flashinfer.py` +376
+  lines (all three of our patches there), `dflash/speculator.py` +83 (the
+  cg-gate dispatch), `qwen4_exp/nvidia/{qsa,qsa_indexer,ops/qsa_indexer}`
+  churn (the qsa patch + the dense fixture), `fa_utils.py −75` (a
+  refactor — re-derive the fa4/mjolnir hunks), `cudagraph_utils.py ±39`.
+  Plus #67006 (online weight-only NVFP4 for DENSE linear layers, merged
+  2026-11-16 post-tag — evaluate for the qwen4 dense day-0 quantization
+  matrix) and #65802/#66118 (online-quant reload / FP8 indexer-wk
+  loading — qwen4-adjacent loader churn).

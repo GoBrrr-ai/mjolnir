@@ -1,0 +1,131 @@
+# NVFP4_FP8KV_DFLASH2_FP8D — NVFP4_FP8KV_DFLASH2 + FP8 weight-only dense projections
+# (MJOLNIR_INKLING2_FP8_DENSE=1, thor-inkling2-fp8dense.patch, in the .env): qkvr, wo_ud,
+# the loop controllers and the sconv taps as e4m3 + per-row fp32 scales (641 MiB freed).
+# EXPERIMENTAL: 2.5-3.0 % relative error per projection; bench accuracy Hard Mode 73.2
+# vs 91.1 for NVFP4_FP8KV_DFLASH2 (Tool calls 88.4 vs 89.1). Not a recommended config.
+# Thor (2026-11-29, quick_decode, T=0): c1 82.5, c2 67.4/stream, c4 66.7/stream (~267
+# aggregate) vs 78.7 / 58.8 / 54.2 without; acceptance c1 3.26 -> 2.99 tokens/step.
+# The YAML is identical to NVFP4_FP8KV_DFLASH2; only the .env sidecar adds the switch.
+#
+# NVFP4_FP8KV_DFLASH2 — NVFP4_FP8KV with the DFlash2 drafter
+# (incoai/Inkling-2-Mini-DFlash2) in place of the checkpoint's own DSpark.
+#
+# DFlash2: a block-diffusion drafter — 5 Qwen3 layers (2048-token sliding
+# window, non-causal over the 8-token draft block), two-tap dynamic
+# convolutions and a top-16 candidate selector; it reads the target's
+# hidden states at layer visits 5/23/41/48 and borrows the target's token
+# embedding (through Inkling's embed_norm) and lm_head — it ships neither.
+# Model card (SGLang, H200, K=7): accepted length 3.9-5.0 vs DSpark's
+# 3.0-3.7. Needs thor-inkling2-dflash2.patch (the selector soft-cap mode,
+# the embed_norm hand-off, Inkling's visit-indexed target_layer_ids): without
+# it the drafter loads and drafts with low acceptance, no error.
+#
+# Differences from NVFP4_FP8KV (everything else is that config):
+#   - speculative-config: method dflash + the draft model; the draft KV stays
+#     bfloat16 and the draft attention runs on FlashInfer — its sliding
+#     window is not implemented by the FA4 path (docs/faq/spec-drafters.md).
+#   - the .env sidecar carries the Thor decode stack (each line documented
+#     there): the draft in its FULL graph at every batch size, the fp8
+#     candidate shortlist (mjolnir.dflash2_head), no target-step draft
+#     metadata, one sconv seq-metadata build, adaptive verify width, CuTe-DSL
+#     W4A16 prefill experts; the fp8 lm_head and the ll110 table are OFF.
+#   - NVFP4_FP8KV_DFLASH2_FP8D = this + fp8 dense weights (experimental: faster,
+#     but bench accuracy Hard Mode 73.2 vs 91.1 without).
+#
+# Thor (2026-11-29, quick_decode, T=0, 512 tokens, 0.80): c1 78.7 tok/s,
+# c2 58.8/stream, c4 54.2/stream (~217 aggregate); DSpark NVFP4_FP8KV on the
+# same client: c1 54.4. bench perf vs upstream NVFP4 (b12): decode +41..+57 %
+# c1 at every depth, prefill -6..-25 % (fp8 KV + the drafter's context
+# precompute; measured before the CuTe-DSL prefill experts).
+#
+# The base config's notes follow.
+#
+# (NVFP4_FP8KV:) NVFP4 with the unit-scale fp8 (e4m3) KV cache on sm_110
+# (the bf16 NVFP4 config's sibling: same serving shape, the KV dtype differs).
+#
+# The checkpoint IS the native quant (ModelOpt): routed experts NVFP4 in
+# layers 0-19 / MXFP8 in 20-23; attention, routers, attention-residual
+# queries, loop controllers and the lm_head BF16/FP32 — served as shipped,
+# via the nightly's own Inkling2 stack (image narandill/mjolnir-vllm
+# v0.35.0rc0.dev, the 2026-11-22 nightly; the first with Inkling 2, #69028).
+#
+# Thor-specific notes (see docs/faq/inkling2.md for the full analysis):
+#   - the model owns its attention (Inkling2AttentionBackend: fused
+#     rel-bias/sink decode kernel + FA4-with-sheared-bias or the sm90
+#     kernel for prefill) — no --attention-backend override, the Mjolnir
+#     decode kernel does not plug into this model
+#   - the image's thor-inkling2-sm110-conv-mix patch routes the per-layer
+#     conv/mix through the torch-compose fallback: the nightly wheel's
+#     prebuilt inkling2 kernels carry no sm_110 cubins yet (upstream
+#     #69167); MJOLNIR_INKLING2_CONV_MIX_NATIVE=1 flips to the native
+#     path once the base carries them
+#   - CUDA graphs: the model defaults to breakable/piecewise capture
+#     (upstream DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES) but the image's
+#     global VLLM_USE_BREAKABLE_CUDAGRAPH=0 forces FULL_DECODE_ONLY — the
+#     sidecar env file carries VLLM_USE_BREAKABLE_CUDAGRAPH=1 for every
+#     serve/bench (an explicit --env still wins). The fused attention
+#     breaks eager by design; the GEMM/MoE mass stays captured. The DSpark
+#     drafter graphs at the c1 policy (N=256 -> graph, N=1 -> eager
+#     min-batch); measured 128K: 21.77 -> 20.00 ms/token, acceptance 0.611.
+#   - KV cache: unit-scale fp8 (e4m3). The model's fp8 path is complete and
+#     arch-generic; thor-inkling2-fp8kv-sm110.patch widens the stock SM120
+#     dtype gate to sm_110 (env-off MJOLNIR_INKLING2_FP8KV=0). Halves the
+#     KV read — the decode window is attention-bound at depth (M0: 23.5% of
+#     the step at 128K, the top kernel). Revived 2026-11-23: the capacity
+#     regime (pool-bound 2.12x@262K) flips the E4 step trade; ~1.8x tokens.
+#
+# Shape: 26B total / 3.5B active looped MoE — 24 physical layers, the core
+# (6-17) run three times with shared weights = 48 layer visits/token; 128
+# experts top-8; 20 sliding-window + 4 full-attention layers, 24Q/8KV hd128.
+# The DSpark drafter ships IN the checkpoint (mtp.safetensors) — no draft
+# model override, unlike the Qwen3.8 cross-checkpoint DSpark configs.
+# ── Env switches (the `.env` sidecar next to this file, `mjolnir serve` loads it)
+# MJOLNIR_LM_HEAD=fp8 — the fp8 lm_head ('LMH8' in the old record names); moved
+# here from the image ENV default — this dir is self-contained now.
+model: thinkingmachines/Inkling-2-Mini
+served-model-name: thinkingmachines/Inkling-2-Mini
+
+dtype: bfloat16
+
+# the cache: unit-scale e4m3 (the patch's gate accepts fp8/fp8_e4m3 on 110)
+kv-cache-dtype: fp8_e4m3
+
+# ── Capacity (the recipe's latency shape; the verified Thor data point is
+# 524288 ctx @ gpu-memory-utilization 0.65, upstream PR #69169 — raise both
+# on a dedicated box). 262144 = the recipe's 128GB-class cap. 0.80 = the
+# dedicated-box validation shape under the 105G host-OOM cap (262K needs ~26.8 GiB of KV on top of the — measured, `verify kv-cache-size`
+# 20261123-112643: the 44.8 GiB pool / 438,082 tokens / 1.67x concurrency
+# 20261123-1728 (0.92): 54.40 GiB / 556,137 tokens / 2.12x — consumed 51.9
+# slim; the 0.87+seqs10 interlude's 71.0 consumed was a one-off. 0.95 = the
+# final notch: the extender's own free-derivative walls at ~57.4 GiB / ~2.25x.
+# ~22 GiB of weights + activation/cudagraph pools; 0.45 — the shared-GPU
+# setting when the Qwen3.8 server lives beside it — fits only ~16K ctx).
+max-model-len: 204800
+max-num-seqs: 8
+max-num-batched-tokens: 8192
+gpu-memory-utilization: 0.95
+
+# ── Attention / multimodal ────────────────────────────────────────────────
+# The vision tower runs on the stock backend selection; TORCH_SDPA is the
+# house sm_110 ViT workaround (the Qwen3.8 PTX crash, vLLM #38411 — the
+# same class of tower; revisit if the nightly's ViT path is healthy).
+mm-encoder-attn-backend: TORCH_SDPA
+
+# ── Speculative Decoding — DFlash2, K=7 (block size 8) ───────────────────
+speculative-config:
+  method: dflash
+  model: incoai/Inkling-2-Mini-DFlash2
+  num_speculative_tokens: 7
+  draft_sample_method: probabilistic
+  kv_cache_dtype: bfloat16
+  attention_backend: FLASHINFER
+
+# ── Parsers (the `inkling` pair, in the nightly) ──────────────────────────
+enable-auto-tool-choice: true
+tool-call-parser: inkling
+reasoning-parser: inkling
+
+# ── Caching ───────────────────────────────────────────────────────────────
+# Prefix caching and chunked prefill run through the model's own
+# KV/conv-state cache managers (48 KV + 48 conv-state caches); the
+# upstream defaults are on — left unset deliberately.

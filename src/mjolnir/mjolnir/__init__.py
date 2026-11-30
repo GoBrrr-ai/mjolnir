@@ -81,7 +81,10 @@ def register() -> None:
         register_backend(enum[BACKEND_NAME], BACKEND_PATH)
     register_backend(enum.CUSTOM, BACKEND_PATH)
     # opt-in lm_head experiments (fp8 head, trimmed draft vocabulary)
-    if os.environ.get("MJOLNIR_LM_HEAD", "").strip() or os.environ.get("MJOLNIR_DRAFT_VOCAB", "").strip():
+    if any(
+        os.environ.get(k, "").strip()
+        for k in ("MJOLNIR_LM_HEAD", "MJOLNIR_DRAFT_VOCAB", "MJOLNIR_DFLASH2_CANDIDATE_HEAD")
+    ):
         try:
             from .lmhead import install_hooks
 
@@ -90,3 +93,13 @@ def register() -> None:
             import logging
 
             logging.getLogger("vllm.mjolnir").warning("Mjolnir lm_head hooks not installed: %r", e)
+    # opt-in W4A4 routed experts (W4A16 NVFP4 checkpoints with calibrated input scales)
+    if os.environ.get("MJOLNIR_NVFP4_MOE_W4A4", "").strip():
+        try:
+            from .moew4a4 import install_hooks as _install_moe_w4a4
+
+            _install_moe_w4a4()
+        except Exception as e:  # noqa: BLE001 - never break vLLM startup
+            import logging
+
+            logging.getLogger("vllm.mjolnir").warning("Mjolnir W4A4 MoE hook not installed: %r", e)

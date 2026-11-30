@@ -18,8 +18,9 @@ Only two things change:
   * the impl: forward() runs the T5 kernel when it gets T5 metadata,
     otherwise it calls the base forward.
 
-KV formats: fp8 (e4m3, vLLM's own cache write), and ``fp6_e2m3`` on the
-image (``thor-fp6-e2m3-kv-cache.patch`` adds the dtype): packed 6-bit codes
+KV formats: fp8 (e4m3, vLLM's own cache write), and ``fp6_e2m3``
+(plugin-registered on vLLM >= 0.33 by ``mjolnir.kvdtype`` from the entry
+point; the 0.32-era image patch is retired): packed 6-bit codes
 with static per-(layer, KV head, channel) scales from a calibration file
 (``mjolnir.kvscales``). Mjolnir writes that cache itself (``mjolnir.kvfp6``),
 T5 reads it directly (the channel scales folded into Q and the output), and
@@ -119,7 +120,11 @@ def _fa4_serves_fp8_kv() -> bool | None:
     elif cache_dtype not in FP8_CACHE_DTYPES:
         return True  # nothing to gate: FA reads bf16/fp16 KV on any version
     head = cfg.model_config.get_head_size()
-    return bool(flash_attn_supports_kv_cache_dtype(cache_dtype, head_size=head, supports_fa4_hd256=True))
+    # N.B. no supports_fa4_hd256: the 0.35.0rc0.dev nightly dropped the
+    # hd256-specific kwarg (and the whole _fa4_hd256_fallback_reason gate)
+    # alongside its native DescaleTensors path — the gate is head-size-blind
+    # there, exactly like the fp8kv grant below.
+    return bool(flash_attn_supports_kv_cache_dtype(cache_dtype, head_size=head))
 
 
 def _resolve_fallback() -> str:
@@ -430,6 +435,18 @@ def _install_fp6_scales(vllm_config, layer_names, h_k: int, d: int) -> None:
 # Impl
 # --------------------------------------------------------------------------
 class MjolnirImpl(_BaseImpl):  # type: ignore[misc, valid-type]
+    def _descale(self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]) -> torch.Tensor | None:
+        # vLLM 0.34 #63232 passes None for a scalar-1 descale; the cute
+        # interface's DescaleTensors then packs the present tensors
+        # positionally, and only the SM90 fp8_kv_dequant branch materializes
+        # the missing slots -- the is_fp8 path (sm_100/110, our fallback)
+        # shifts K/V scales into the wrong fields and silently corrupts the
+        # attention (the fp6 fallback's period-1 token loops; see
+        # PATCHES.md "0.34 fp6 fallback"). 0.33 always passed real tensors:
+        # keep doing exactly that (the interface's stride canonicalization is
+        # proven innocent -- the bug is the None, not the view).
+        return scale.expand(shape)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # T5 quantizes Q itself (dynamic, per (sequence, KV head)); the
@@ -803,11 +820,17 @@ class MjolnirAttentionBackend(_Base):  # type: ignore[misc, valid-type]
         return ours or list(base)
 
     # -- KV cache dtypes --------------------------------------------------
-    # The fallback's own list, plus fp6_e2m3 where vLLM knows the dtype (the
-    # image's thor-fp6-e2m3-kv-cache patch) and the fallback can read the fp8
-    # scratch (see _fallback_serves_fp8_scratch).
-    supported_kv_cache_dtypes: ClassVar[list] = list(getattr(_Base, "supported_kv_cache_dtypes", [])) + (
-        list(FP6_CACHE_DTYPES) if _fallback_serves_fp8_scratch() else []
+    # fp8/e4m3 (the kernel's own) + the fallback's list, plus fp6_e2m3 where
+    # vLLM knows the dtype (the mjolnir.kvdtype plugin registration on
+    # >= 0.33) and the fallback can read the fp8 scratch. The fp8 entries
+    # are explicit: the 0.35.0rc0.dev nightly's AttentionBackend base list
+    # is auto/float16/bfloat16 only, and its new validate_configuration
+    # silently falls back to the auto selection when the named backend
+    # rejects the run's dtype.
+    supported_kv_cache_dtypes: ClassVar[list] = (
+        list(FP8_CACHE_DTYPES)
+        + [d for d in getattr(_Base, "supported_kv_cache_dtypes", []) if d not in FP8_CACHE_DTYPES]
+        + (list(FP6_CACHE_DTYPES) if _fallback_serves_fp8_scratch() else [])
     )
 
     @classmethod

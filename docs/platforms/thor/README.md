@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../../../assets/hero-thor.jpg" alt="Mjolnir on Jetson AGX Thor" width="100%">
+  <img src="../../../assets/hero-thor.webp" alt="Mjolnir on Jetson AGX Thor" width="100%">
 </p>
 
 # <img src="../../../assets/emoji/mjolnir_thor_emoji.png" alt="" width="28" align="absmiddle"> Jetson AGX Thor
@@ -19,7 +19,7 @@ default.
 
 ## Serving on Jetson AGX Thor
 
-<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/opening-thor-infographic.jpg" alt="Mjolnir vs the official vLLM image — end-to-end serving" width="100%">
+<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/opening-thor-infographic.svg" alt="Mjolnir vs the official vLLM image — end-to-end serving" width="100%">
 
 
 ## Measured Models
@@ -33,8 +33,10 @@ speeds. Per-config availability lives on each [model page](../../../configs/).
     <tr><th align="left" width="250">model</th><th align="center" width="250">default config</th><th align="center" width="250">decode</th><th align="center" width="250">prefill</th></tr>
   </thead>
   <tbody>
-    <tr><td align="left"><a href="../../../configs/Qwen/Qwen3.8-27B/README.md"><code>Qwen/Qwen3.8-27B</code></a></td><td align="center"><a href="../../../configs/Qwen/Qwen3.8-27B/NVFP4_MJOLNIR_E2M3_LMH8_VT64K/README.md"><code>NVFP4_MJOLNIR_E2M3_LMH8_VT64K</code></a></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3_LMH8_VT64K">✅ 36.4 t/s</span></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3_LMH8_VT64K">4427.6 t/s</span></td></tr>
+    <tr><td align="left"><a href="../../../configs/Qwen/Qwen3.8-27B/README.md"><code>Qwen/Qwen3.8-27B</code></a></td><td align="center"><a href="../../../configs/Qwen/Qwen3.8-27B/NVFP4_MJOLNIR_E2M3_LMH8_VT64K/README.md"><code>NVFP4_MJOLNIR_E2M3_LMH8_VT64K</code></a></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3_LMH8_VT64K">✅ 40.7 t/s</span></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3_LMH8_VT64K">4325.4 t/s</span></td></tr>
     <tr><td align="left"><a href="../../../configs/nvidia/Qwen3.6-35B-A3B/README.md"><code>nvidia/Qwen3.6-35B-A3B</code></a></td><td align="center"><a href="../../../configs/nvidia/Qwen3.6-35B-A3B/NVFP4_MJOLNIR_E2M3_LMH8_VT64K/README.md"><code>NVFP4_MJOLNIR_E2M3_LMH8_VT64K</code></a></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3">✅ 126.2 t/s</span></td><td align="center"><span title="NVFP4_MJOLNIR_E2M3">7575.5 t/s</span></td></tr>
+    <tr><td align="left"><a href="../../../configs/nvidia/Qwen3.8-Flash-Next/README.md"><code>nvidia/Qwen3.8-Flash-Next</code></a></td><td align="center"><a href="../../../configs/nvidia/Qwen3.8-Flash-Next/NVFP4_SFP8/README.md"><code>NVFP4_SFP8</code></a></td><td align="center"><span title="NVFP4_SFP8">✅ 40.5 t/s</span></td><td align="center"><span title="NVFP4_SFP8">2991.0 t/s</span></td></tr>
+    <tr><td align="left"><a href="../../../configs/thinkingmachines/Inkling-2-Mini/README.md"><code>thinkingmachines/Inkling-2-Mini</code></a></td><td align="center"><a href="../../../configs/thinkingmachines/Inkling-2-Mini/NVFP4/README.md"><code>NVFP4</code></a></td><td align="center"><span title="NVFP4_FP8KV_DFLASH2_FP8D">✅ 70.7 t/s</span></td><td align="center"><span title="NVFP4_FP8KV_DFLASH2_FP8D">3890.3 t/s</span></td></tr>
   </tbody>
 </table>
 
@@ -47,35 +49,23 @@ from raw results in [`benchmarks/raw/verify/`](../../../benchmarks/raw/verify/)
 by `mjolnir plot --readme`; every chapter ends with the command that
 reproduces it.
 
-**Where it stands:** 1.21× FlashInfer (geomean over L = 128 4K 8K 16K 32K 64K 128K 256K), 2.17× FlashAttention 4 hd256 (fp8 Q+KV, as the patched image serves it: 1-CTA decode, no SplitKV), 97 / 97 correctness checks — run `20261103-022903`.
-
-<details>
-<summary>How the % and × here are calculated</summary>
-
-- **Time per decode step** = Nsight Compute kernel time (`gpu__time_duration`) of the decode kernel **plus** its split-KV merge kernel, at base clocks with a cold L2, median over the iterations. The reference legs — FlashInfer, plus FlashAttention 4 hd256 where the platform has that leg — are measured the same way, at the same L, in the same run.
-- **Speedup ×** = reference time ÷ Mjolnir time. `1.24×` means Mjolnir needs 1 ÷ 1.24 = 81% of the reference's time per step (19% less time); below 1 the reference is faster.
-- **Geomean over L** = exp(mean of ln(speedup at each L)): every context length weighs the same, and one large ratio cannot dominate the way it would in an arithmetic mean.
-- **Colors / "beyond the noise band"**: green = speedup ≥ 1.03, grey = within ±3%, red ≤ 0.97. ±3% (`NOISE_PCT`) is how far a same-run ratio moves between repeated runs on a dedicated board.
-
-</details><br />
-
-<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/kernel-speedup.png" alt="Mjolnir decode speedup over FlashInfer" width="100%">
+> No headline run in this checkout yet — `mjolnir verify bench`.
 
 | # | chapter | question | status |
 |---|---|---|---|
-| 1 | [Correctness matrix](kernel/correctness.md) | kernel vs the bit-faithful emulator: every layout, format, page size, q_len, Q dtype | ✅ run `20261103-023822` |
-| 2 | [Headline L-sweep](kernel/sweep.md) | Mjolnir vs FlashInfer, fp8 KV — same-run kernel medians | ✅ run `20261103-022903` |
-| 3 | [Head-major pages](kernel/hndsweep.md) | FlashInfer on NHD and HND vs Mjolnir on HND — is HND a kernel win or a layout win? | ✅ run `20261012-203356` |
-| 4 | [KV layouts and formats](kernel/kvfmt.md) | fp8 / fp6 / fp4 / nvfp4 KV on NHD / interleaved / HND pages (ncu + wall clock) | ✅ run `20261012-203801` |
-| 5 | [KV format accuracy](kernel/quant.md) | relative L2 error of each KV format vs unquantized KV, at every L | ✅ run `20261012-205732` |
-| 6 | [KV cache capacity](kernel/kv-cache-size.md) | tokens of KV each config fits (vLLM's startup sizing), and the concurrency that buys per context | ✅ run `20261013-124353` |
+| 1 | [Correctness matrix](kernel/correctness.md) | kernel vs the bit-faithful emulator: every layout, format, page size, q_len, Q dtype | ✅ run `20261122-164644` |
+| 2 | [Headline L-sweep](kernel/sweep.md) | Mjolnir vs FlashInfer, fp8 KV — same-run kernel medians | ✅ run `20261122-164701` |
+| 3 | [Head-major pages](kernel/hndsweep.md) | FlashInfer on NHD and HND vs Mjolnir on HND — is HND a kernel win or a layout win? | ✅ run `20261122-164714` |
+| 4 | [KV layouts and formats](kernel/kvfmt.md) | fp8 / fp6 / fp4 / nvfp4 KV on NHD / interleaved / HND pages (ncu + wall clock) | ✅ run `20261122-164733` |
+| 5 | [KV format accuracy](kernel/quant.md) | relative L2 error of each KV format vs unquantized KV, at every L | ✅ run `20261122-164808` |
+| 6 | [KV cache capacity](kernel/kv-cache-size.md) | tokens of KV each config fits (vLLM's startup sizing), and the concurrency that buys per context | ✅ run `20261122-170331` |
 | 7 | [Speculative decoding](kernel/spec.md) | MTP acceptance per draft position and decode t/s for 1-N draft tokens, per config — the best draft count | ✅ run `20261014-182829` |
-| 8 | [Full profiles per KV format](kernel/fp6prof.md) | full ncu profiles: L2 sectors vs requests vs time, warp stalls, per KV format | ✅ run `20261017-212447` |
-| 9 | [KV ring depth](kernel/ring.md) | TMA→MMA ring depth (--kv_stages) sweep at every L | ✅ run `20261012-210506` |
-| 10 | [L2 prefetch](kernel/prefetch.md) | TMA L2 prefetch distance (--l2_prefetch) sweep | ✅ run `20261012-211441` |
-| 11 | [Programmatic dependent launch](kernel/pdl.md) | PDL on/off wall clock (decode overlaps the previous kernel; merge launches early) | ✅ run `20261012-212058` |
-| 12 | [Flag A/B](kernel/ab.md) | any harness flag sets, ncu + wall clock (default: evict-first x PDL) | ✅ run `20261012-212748` |
-| 13 | [Accuracy](kernel/accuracy.md) | Does a serving config keep the model's answers? Tool calling (standard + Hard Mode), GSM8K / MMLU / IFEval on demand — `mjolnir bench accuracy` | ✅ run `20261017-210613` |
+| 8 | [Full profiles per KV format](kernel/fp6prof.md) | full ncu profiles: L2 sectors vs requests vs time, warp stalls, per KV format | ✅ run `20261122-164920` |
+| 9 | [KV ring depth](kernel/ring.md) | TMA→MMA ring depth (--kv_stages) sweep at every L | ✅ run `20261122-164815` |
+| 10 | [L2 prefetch](kernel/prefetch.md) | TMA L2 prefetch distance (--l2_prefetch) sweep | ✅ run `20261122-164835` |
+| 11 | [Programmatic dependent launch](kernel/pdl.md) | PDL on/off wall clock (decode overlaps the previous kernel; merge launches early) | ✅ run `20261122-164849` |
+| 12 | [Flag A/B](kernel/ab.md) | any harness flag sets, ncu + wall clock (default: evict-first x PDL) | ✅ run `20261122-164857` |
+| 13 | [Accuracy](kernel/accuracy.md) | Does a serving config keep the model's answers? Tool calling (standard + Hard Mode), GSM8K / MMLU / IFEval on demand — `mjolnir bench accuracy` | ✅ run `20261130-001652` |
 
 
 
@@ -89,28 +79,20 @@ Measured on a dedicated Thor: a same-run ratio repeats within ±3% between runs,
 |---|---|---|---|
 | **Mjolnir · e2m3 KV** | `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` | Mjolnir kernel + fp8 lm_head + 64K MTP drafter | e2m3, HND pages |
 | **Mjolnir · fp8 KV** | `NVFP4_MJOLNIR` | Mjolnir kernel | fp8 e4m3, HND pages |
-| **FlashInfer · fp8 KV** | `NVFP4` | The fastest official vllm 0.33.0 FlashInfer for `sm_110` | fp8 e4m3, NHD pages |
-| **FlashAttention&nbsp;4 · hd256 fp8** | `NVFP4_FA4hd256` | FA4 hd256 as our image serves it — the patched FA4: 1-CTA decode carve-out, no SplitKV (structural in vLLM 0.33.0's vendored kernel) | fp8 e4m3 Q+KV, NHD pages |
-| **FlashAttention&nbsp;2 · bf16 KV** | `NVFP4_FA2` | FA2 — on demand (`--legs fa2`); stock vLLM 0.33.0's `sm_110` default | bf16 $\color{grey}\scriptstyle\text{(FA2 has no fp8 KV)}$ |
+| **FlashInfer · fp8 KV** | `NVFP4` | The fastest official vllm  FlashInfer for `sm_110` | fp8 e4m3, NHD pages |
+| **FlashAttention&nbsp;4 · hd256 fp8** | `NVFP4_FA4hd256` | FA4 hd256 as our image serves it — the patched FA4: 1-CTA decode carve-out, no SplitKV (structural in vLLM 's vendored kernel) | fp8 e4m3 Q+KV, NHD pages |
+| **FlashAttention&nbsp;2 · bf16 KV** | `NVFP4_FA2` | FA2 — on demand (`--legs fa2`); stock vLLM 's `sm_110` default | bf16 $\color{grey}\scriptstyle\text{(FA2 has no fp8 KV)}$ |
 
 
-<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/kernel-latency.png" alt="Decode latency per step vs context length" width="100%">
+
 
 | L | FlashInfer | FA4 hd256 | Mjolnir fp8 | Mjolnir e2m3 | fp8 vs FI | e2m3 vs FI | fp8 vs FA4 | e2m3 vs FA4 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| **128** | 21.1&nbsp;µs | 21.6&nbsp;µs | 14.6&nbsp;µs | **14.1&nbsp;µs** | $\color{#16a34a}{\mathbf{1.44\times}}$ | $\color{#16a34a}{\mathbf{1.49\times}}$ | $\color{#16a34a}{\mathbf{1.48\times}}$ | $\color{#16a34a}{\mathbf{1.53\times}}$ |
-| **4K** | 60.6&nbsp;µs | 104.5&nbsp;µs | 54.7&nbsp;µs | **51.0&nbsp;µs** | $\color{#16a34a}{\mathbf{1.11\times}}$ | $\color{#16a34a}{\mathbf{1.19\times}}$ | $\color{#16a34a}{\mathbf{1.91\times}}$ | $\color{#16a34a}{\mathbf{2.05\times}}$ |
-| **8K** | 99.0&nbsp;µs | 193.8&nbsp;µs | 89.2&nbsp;µs | **88.1&nbsp;µs** | $\color{#16a34a}{\mathbf{1.11\times}}$ | $\color{#16a34a}{\mathbf{1.12\times}}$ | $\color{#16a34a}{\mathbf{2.17\times}}$ | $\color{#16a34a}{\mathbf{2.20\times}}$ |
-| **16K** | 187.9&nbsp;µs | 370.0&nbsp;µs | **172.3&nbsp;µs** | 174.5&nbsp;µs | $\color{#16a34a}{\mathbf{1.09\times}}$ | $\color{#16a34a}{\mathbf{1.08\times}}$ | $\color{#16a34a}{\mathbf{2.15\times}}$ | $\color{#16a34a}{\mathbf{2.12\times}}$ |
-| **32K** | 355.7&nbsp;µs | 703.8&nbsp;µs | 347.2&nbsp;µs | **314.2&nbsp;µs** | $\color{grey}{1.02\times}$ | $\color{#16a34a}{\mathbf{1.13\times}}$ | $\color{#16a34a}{\mathbf{2.03\times}}$ | $\color{#16a34a}{\mathbf{2.24\times}}$ |
-| **64K** | 735.0&nbsp;µs | 1.37&nbsp;ms | 655.4&nbsp;µs | **590.5&nbsp;µs** | $\color{#16a34a}{\mathbf{1.12\times}}$ | $\color{#16a34a}{\mathbf{1.24\times}}$ | $\color{#16a34a}{\mathbf{2.09\times}}$ | $\color{#16a34a}{\mathbf{2.32\times}}$ |
-| **128K** | 1.32&nbsp;ms | 2.72&nbsp;ms | 1.24&nbsp;ms | **1.10&nbsp;ms** | $\color{#16a34a}{\mathbf{1.06\times}}$ | $\color{#16a34a}{\mathbf{1.20\times}}$ | $\color{#16a34a}{\mathbf{2.20\times}}$ | $\color{#16a34a}{\mathbf{2.48\times}}$ |
-| **256K** | 2.56&nbsp;ms | 5.37&nbsp;ms | 2.44&nbsp;ms | **2.05&nbsp;ms** | $\color{#16a34a}{\mathbf{1.05\times}}$ | $\color{#16a34a}{\mathbf{1.25\times}}$ | $\color{#16a34a}{\mathbf{2.20\times}}$ | $\color{#16a34a}{\mathbf{2.62\times}}$ |
-| geomean |  |  |  |  | $\color{#16a34a}{\mathbf{1.12\times}}$ | $\color{#16a34a}{\mathbf{1.21\times}}$ | $\color{#16a34a}{\mathbf{2.01\times}}$ | $\color{#16a34a}{\mathbf{2.17\times}}$ |
+| geomean |  |  |  |  | — | — | — | — |
 
 > <sub>Bold = fastest at that `L`. Ratio columns: baseline time ÷ this kernel's time (green = faster beyond noise).</sub>
 
-<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/kernel-bandwidth.png" alt="Effective KV bandwidth vs the LPDDR5X peak" width="100%">
+
 
 
 ## End to end
@@ -120,34 +102,34 @@ own history (`latest_pair`), decode tokens/s per request at 1 request.
 
 | official | Mjolnir | official t/s | Mjolnir t/s | change | at |
 |---|---|--:|--:|--:|---|
-| `NVFP4` | `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` | 22.7 | 34.2 | +50.9% | 32K |
+| `NVFP4` | `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` | 24.4 | 31.8 | +30.3% | 32K |
 
-<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-decode.png" alt="End-to-end decode throughput: official vLLM vs Mjolnir" width="100%">
+<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-decode.svg" alt="End-to-end decode throughput: official vLLM vs Mjolnir" width="100%">
 
-<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-prefill.png" alt="End-to-end prompt processing: official vLLM vs Mjolnir" width="100%">
+<img src="../../../assets/benchmarks/thor/Qwen3.8-27B/e2e-prefill.svg" alt="End-to-end prompt processing: official vLLM vs Mjolnir" width="100%">
 
 
 Each cell: official → **Mjolnir** and the relative change of the value — **throughput change** for decode and prefill, **latency change** for TTFT and ITL.
 
 | context | requests | decode (t/s, ↑) $\color{grey}\scriptstyle\text{throughput change}$ | prefill (t/s, ↑) $\color{grey}\scriptstyle\text{throughput change}$ | TTFT (ms, ↓) $\color{grey}\scriptstyle\text{latency change}$ | ITL (ms, ↓) $\color{grey}\scriptstyle\text{latency change}$ |
 |--:|--:|--:|--:|--:|--:|
-| no ctx | 1 | 21.7 → **36.4** $\color{#16a34a}{\text{+67.9\\%}}$ | — | 896 → **708** $\color{#16a34a}{\text{−21.0\\%}}$ | 47.7 → **27.6** $\color{#16a34a}{\text{−42.2\\%}}$ |
-| 4K | 1 | 22.5 → **32.9** $\color{#16a34a}{\text{+46.3\\%}}$ | 2,778 → **7,469** $\color{#16a34a}{\text{+168.9\\%}}$ | 2,334 → **1,979** $\color{#16a34a}{\text{−15.2\\%}}$ | 44.6 → **30.9** $\color{#16a34a}{\text{−30.7\\%}}$ |
-| 8K | 1 | 23.4 → **36.4** $\color{#16a34a}{\text{+55.4\\%}}$ | 2,485 → **4,428** $\color{#16a34a}{\text{+78.2\\%}}$ | 4,243 → **3,467** $\color{#16a34a}{\text{−18.3\\%}}$ | 42.9 → **27.7** $\color{#16a34a}{\text{−35.5\\%}}$ |
-| 16K | 1 | 23.7 → **36.2** $\color{#16a34a}{\text{+52.9\\%}}$ | 2,178 → **3,465** $\color{#16a34a}{\text{+59.1\\%}}$ | 8,585 → **6,475** $\color{#16a34a}{\text{−24.6\\%}}$ | 42.6 → **27.9** $\color{#16a34a}{\text{−34.6\\%}}$ |
-| 32K | 1 | 22.7 → **34.2** $\color{#16a34a}{\text{+50.9\\%}}$ | 1,746 → **2,943** $\color{#16a34a}{\text{+68.6\\%}}$ | 20,068 → **12,986** $\color{#16a34a}{\text{−35.3\\%}}$ | 44.3 → **29.3** $\color{#16a34a}{\text{−33.8\\%}}$ |
-| no ctx | 2 | 44.6 → **68.3** $\color{#16a34a}{\text{+53.1\\%}}$ | — | 1,428 → **1,248** $\color{#16a34a}{\text{−12.6\\%}}$ | 43.0 → **27.7** $\color{#16a34a}{\text{−35.7\\%}}$ |
-| 4K | 2 | 44.4 → **67.2** $\color{#16a34a}{\text{+51.4\\%}}$ | 2,727 → **3,017** $\color{#16a34a}{\text{+10.6\\%}}$ | 4,442 → **4,076** $\color{#16a34a}{\text{−8.2\\%}}$ | 43.1 → **28.5** $\color{#16a34a}{\text{−33.7\\%}}$ |
-| 8K | 2 | 44.1 → **59.8** $\color{#16a34a}{\text{+35.8\\%}}$ | 2,453 → **2,967** $\color{#16a34a}{\text{+21.0\\%}}$ | 8,286 → **6,784** $\color{#16a34a}{\text{−18.1\\%}}$ | 43.7 → **30.6** $\color{#16a34a}{\text{−30.1\\%}}$ |
-| 16K | 2 | 40.9 → **58.8** $\color{#16a34a}{\text{+43.8\\%}}$ | 2,166 → **2,829** $\color{#16a34a}{\text{+30.6\\%}}$ | 16,951 → **12,949** $\color{#16a34a}{\text{−23.6\\%}}$ | 46.1 → **30.8** $\color{#16a34a}{\text{−33.1\\%}}$ |
-| 32K | 2 | 39.2 → **45.3** $\color{#16a34a}{\text{+15.6\\%}}$ | 1,738 → **2,655** $\color{#16a34a}{\text{+52.8\\%}}$ | 39,691 → **25,600** $\color{#16a34a}{\text{−35.5\\%}}$ | 46.9 → **36.8** $\color{#16a34a}{\text{−21.6\\%}}$ |
-| no ctx | 4 | 80.1 → **110.3** $\color{#16a34a}{\text{+37.7\\%}}$ | — | 2,757 → **2,514** $\color{#16a34a}{\text{−8.8\\%}}$ | 44.7 → **30.9** $\color{#16a34a}{\text{−31.0\\%}}$ |
-| 4K | 4 | 78.0 → **98.9** $\color{#16a34a}{\text{+26.7\\%}}$ | 2,681 → **2,958** $\color{#16a34a}{\text{+10.3\\%}}$ | 9,009 → **8,144** $\color{#16a34a}{\text{−9.6\\%}}$ | 46.0 → **33.4** $\color{#16a34a}{\text{−27.4\\%}}$ |
-| 8K | 4 | 74.8 → **71.7** $\color{#dc2626}{\text{−4.1\\%}}$ | 2,434 → **2,893** $\color{#16a34a}{\text{+18.8\\%}}$ | 16,676 → **13,444** $\color{#16a34a}{\text{−19.4\\%}}$ | 47.4 → **39.8** $\color{#16a34a}{\text{−15.9\\%}}$ |
-| 16K | 4 | 41.6 → **45.3** $\color{#16a34a}{\text{+8.8\\%}}$ | 2,133 → **2,755** $\color{#16a34a}{\text{+29.1\\%}}$ | 33,024 → **24,775** $\color{#16a34a}{\text{−25.0\\%}}$ | 59.6 → **51.2** $\color{#16a34a}{\text{−14.1\\%}}$ |
-| 32K | 4 | 11.1 → **16.0** $\color{#16a34a}{\text{+44.7\\%}}$ | 1,679 → **2,726** $\color{#16a34a}{\text{+62.4\\%}}$ | 67,684 → **41,074** $\color{#16a34a}{\text{−39.3\\%}}$ | 171.4 → **120.5** $\color{#16a34a}{\text{−29.7\\%}}$ |
+| no ctx | 1 | 22.1 → **40.7** $\color{#16a34a}{\text{+84.1\\%}}$ | — | 836 → **669** $\color{#16a34a}{\text{−20.0\\%}}$ | 47.4 → **24.9** $\color{#16a34a}{\text{−47.5\\%}}$ |
+| 4K | 1 | 25.1 → **38.7** $\color{#16a34a}{\text{+54.1\\%}}$ | 2,915 → **7,382** $\color{#16a34a}{\text{+153.2\\%}}$ | 2,253 → **1,983** $\color{#16a34a}{\text{−12.0\\%}}$ | 40.0 → **26.1** $\color{#16a34a}{\text{−34.8\\%}}$ |
+| 8K | 1 | 24.6 → **36.2** $\color{#16a34a}{\text{+47.0\\%}}$ | 2,609 → **4,325** $\color{#16a34a}{\text{+65.8\\%}}$ | 4,070 → **3,515** $\color{#16a34a}{\text{−13.7\\%}}$ | 41.1 → **28.0** $\color{#16a34a}{\text{−31.8\\%}}$ |
+| 16K | 1 | 23.6 → **34.1** $\color{#16a34a}{\text{+44.6\\%}}$ | 2,264 → **3,635** $\color{#16a34a}{\text{+60.5\\%}}$ | 8,287 → **6,219** $\color{#16a34a}{\text{−25.0\\%}}$ | 42.5 → **29.8** $\color{#16a34a}{\text{−30.0\\%}}$ |
+| 32K | 1 | 24.4 → **31.8** $\color{#16a34a}{\text{+30.3\\%}}$ | 1,801 → **3,118** $\color{#16a34a}{\text{+73.1\\%}}$ | 19,473 → **12,312** $\color{#16a34a}{\text{−36.8\\%}}$ | 41.4 → **31.5** $\color{#16a34a}{\text{−23.8\\%}}$ |
+| no ctx | 2 | 47.2 → **67.1** $\color{#16a34a}{\text{+42.2\\%}}$ | — | 1,333 → **1,230** $\color{#16a34a}{\text{−7.7\\%}}$ | 40.1 → **28.5** $\color{#16a34a}{\text{−29.0\\%}}$ |
+| 4K | 2 | 47.0 → **64.1** $\color{#16a34a}{\text{+36.4\\%}}$ | 2,821 → **3,172** $\color{#16a34a}{\text{+12.5\\%}}$ | 4,296 → **3,829** $\color{#16a34a}{\text{−10.9\\%}}$ | 40.9 → **28.8** $\color{#16a34a}{\text{−29.7\\%}}$ |
+| 8K | 2 | 47.8 → **65.1** $\color{#16a34a}{\text{+36.2\\%}}$ | 2,559 → **2,979** $\color{#16a34a}{\text{+16.4\\%}}$ | 7,942 → **6,749** $\color{#16a34a}{\text{−15.0\\%}}$ | 40.9 → **28.8** $\color{#16a34a}{\text{−29.5\\%}}$ |
+| 16K | 2 | 45.1 → **58.8** $\color{#16a34a}{\text{+30.2\\%}}$ | 2,240 → **2,965** $\color{#16a34a}{\text{+32.4\\%}}$ | 16,399 → **12,380** $\color{#16a34a}{\text{−24.5\\%}}$ | 42.7 → **31.1** $\color{#16a34a}{\text{−27.2\\%}}$ |
+| 32K | 2 | 38.3 → **47.5** $\color{#16a34a}{\text{+24.1\\%}}$ | 1,787 → **2,817** $\color{#16a34a}{\text{+57.7\\%}}$ | 38,602 → **24,062** $\color{#16a34a}{\text{−37.7\\%}}$ | 47.0 → **35.5** $\color{#16a34a}{\text{−24.4\\%}}$ |
+| no ctx | 4 | 89.8 → **107.6** $\color{#16a34a}{\text{+19.9\\%}}$ | — | 2,591 → **2,379** $\color{#16a34a}{\text{−8.2\\%}}$ | 41.5 → **30.6** $\color{#16a34a}{\text{−26.4\\%}}$ |
+| 4K | 4 | 78.9 → **105.1** $\color{#16a34a}{\text{+33.2\\%}}$ | 2,772 → **3,098** $\color{#16a34a}{\text{+11.7\\%}}$ | 8,716 → **7,777** $\color{#16a34a}{\text{−10.8\\%}}$ | 45.2 → **31.8** $\color{#16a34a}{\text{−29.7\\%}}$ |
+| 8K | 4 | 80.5 → **66.3** $\color{#dc2626}{\text{−17.7\\%}}$ | 2,533 → **2,982** $\color{#16a34a}{\text{+17.7\\%}}$ | 16,028 → **12,895** $\color{#16a34a}{\text{−19.5\\%}}$ | 45.1 → **39.1** $\color{#16a34a}{\text{−13.4\\%}}$ |
+| 16K | 4 | 42.9 → **46.8** $\color{#16a34a}{\text{+9.1\\%}}$ | 2,217 → **2,894** $\color{#16a34a}{\text{+30.5\\%}}$ | 31,760 → **23,418** $\color{#16a34a}{\text{−26.3\\%}}$ | 57.2 → **49.4** $\color{#16a34a}{\text{−13.7\\%}}$ |
+| 32K | 4 | 11.7 → **16.7** $\color{#16a34a}{\text{+42.3\\%}}$ | 1,767 → **2,755** $\color{#16a34a}{\text{+55.9\\%}}$ | 64,923 → **40,102** $\color{#16a34a}{\text{−38.2\\%}}$ | 156.8 → **116.8** $\color{#16a34a}{\text{−25.5\\%}}$ |
 
-> <sub>official: `vllm/vllm-openai:v0.33.0 · NVFP4 (vLLM 0.33.0 (official image))` · Mjolnir: `narandill/mjolnir-vllm:v0.33.0-headfix3 · NVFP4_MJOLNIR_E2M3_LMH8_VT64K (Mjolnir fp6 KV + fp8 lm_head + 64K draft vocab)` · TTFT = time to first token; ITL = inter-token latency (1000 / per-request decode rate) · from [`benchmarks/history.jsonl`](../../../benchmarks/history.jsonl).</sub>
+> <sub>official: `vllm/vllm-openai:v0.34.0 · NVFP4 (vLLM 0.34.0 (official image))` · Mjolnir: `narandill/mjolnir-vllm:v0.34.0 · NVFP4_MJOLNIR_E2M3_LMH8_VT64K (Mjolnir fp6 KV + fp8 lm_head + 64K draft vocab)` · TTFT = time to first token; ITL = inter-token latency (1000 / per-request decode rate) · from [`benchmarks/history.jsonl`](../../../benchmarks/history.jsonl).</sub>
 
 <details>
 <summary>How the % and × here are calculated</summary>
@@ -177,7 +159,7 @@ The full walkthrough — one chapter per experiment, each with its chart, data t
 
 ## <img src="../../../assets/emoji/mjolnir_thor_emoji.png" alt="" width="26" align="absmiddle"> What's in the Mjolnir image
 
-[`narandill/mjolnir-vllm:v0.33.0`](https://hub.docker.com/r/narandill/mjolnir-vllm) = the official `vllm/vllm-openai:v0.33.0` image + the `mjolnir-kernel` package + a hand-adapted [patch stack for Thor](../../../docker/vllm-thor/PATCHES.md) — the full inventory lives there and in the image's Docker Hub description. Tags follow the upstream vLLM version.
+[`narandill/mjolnir-vllm`](https://hub.docker.com/r/narandill/mjolnir-vllm) = the official `vllm/vllm-openai:v` image + the `mjolnir-kernel` package + a hand-adapted [patch stack for Thor](../../../docker/vllm-thor/PATCHES.md) — the full inventory lives there and in the image's Docker Hub description. Tags follow the upstream vLLM version.
 
 
 

@@ -39,7 +39,7 @@ Explore the numbers in [the interactive charts](https://GoBrrr-ai.github.io/mjol
 | TTFT (ms) | 80,052 | 34,676 | −56.7% |
 | ITL (ms) | 14.3 | 9.8 | −31.8% |
 
-<img src="../../../../assets/benchmarks/thor/Qwen3.6-35B-A3B/e2e-decode.png" alt="End-to-end decode throughput" width="100%">
+<img src="../../../../assets/benchmarks/thor/Qwen3.6-35B-A3B/e2e-decode.svg" alt="End-to-end decode throughput" width="100%">
 
 <details>
 <summary>How the % and × here are calculated</summary>
@@ -62,21 +62,6 @@ Mjolnir · fp6 KV, 1 request: best with **3 drafts** — 25.7 t/s per request, 3
 - **tokens/step** = 1 + accepted draft tokens ÷ verify steps, from vLLM's speculative-decoding counters read before and after the block; **accept @i** = the share of verify steps whose i-th draft was accepted.
 - **decode t/s per request** = (generated tokens − 1) ÷ (time of the last token − time of the first token); **aggregate t/s** = all generated tokens ÷ the block's wall time.
 - ★ = the draft count with the highest decode t/s for that config and concurrency.
-
-</details><br />
-</details>
-
-<details>
-<summary>KV capacity</summary>
-
-**Mjolnir · fp6 e2m3 KV**: **2,645,421 tokens**, 12.9 requests at the full 200K context (vLLM's own estimate).
-
-<details>
-<summary>How the % and × here are calculated</summary>
-
-- **KV tokens** and KV memory come from vLLM's own startup log ("GPU KV cache size", "Available KV cache memory") for the same model and memory budget.
-- **vs first** = this row's KV tokens ÷ the first row's (`1.33×` = 33% more tokens).
-- **fits @ L** = ⌊KV tokens ÷ (L + 2,048 prompt + 128 generated)⌋ — whole requests of the e2e bench's shape that fit at once (`max-num-seqs` ignored).
 
 </details><br />
 </details>

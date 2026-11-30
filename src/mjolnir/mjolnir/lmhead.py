@@ -20,6 +20,17 @@ in through the ``.env`` sidecar inside its config dir, see
   row-slice) with no dequant->bf16 up-scale; the one exception is a bf16 head,
   which goes to fp8 only when ``MJOLNIR_LM_HEAD=fp8`` is set.
 
+* ``MJOLNIR_MTP_LAYER=fp8`` — the drafter's own Linear weights (the MTP
+  layer + its eh_proj ``fc``; ~0.9 GB bf16 on Qwen3.8-27B, re-read on every
+  draft step) quantized to e4m3 per row at load and run through the same
+  fp8 GEMM. Drafter-only: verification stays lossless; acceptance may shift
+  a little (measure with ``verify spec`` before adopting). The bf16
+  originals are freed (~0.45 GiB back to the KV cache). Measured negative
+  on sm_110 — see config ``NVFP4_MJOLNIR_E2M3_LMH8_VT64K_M8``; the broader,
+  serving-tuned variant is ``MJOLNIR_MTP_FP8``: fp8-row-quantize every big
+  (>= 16M param) unquantized drafter Linear at load, same scheme + self-test
+  as the head.
+
 The hooks wrap ``GPUModelRunner.load_model`` (installed by
 ``mjolnir.register`` when either variable is set) and run after the target
 and the drafter are loaded, before CUDA-graph capture.
@@ -50,10 +61,15 @@ ENV_DRAFT_VOCAB_SIZE = "MJOLNIR_DRAFT_VOCAB_SIZE"
 # bf16/fp8. Set to 0/off to force the dequant->fp8 fallback (the A/B control).
 # The NVFP4 in-kernel GEMM is CUDA-only and self-checked; A/B on the Thor.
 ENV_DRAFT_VOCAB_NATIVE = "MJOLNIR_DRAFT_VOCAB_NATIVE"
+ENV_MTP_LAYER = "MJOLNIR_MTP_LAYER"
 FP8_MAX = 448.0
 SMALL_M = 64  # beyond this many rows (prompt logprobs) the dequantized chunks win
 HEAD_TILES_ENV = "MJOLNIR_LM_HEAD_TILES"  # "BN,BK,warps,stages" head-GEMV override
 ENV_MTP_FP8 = "MJOLNIR_MTP_FP8"  # fp8-row-quantize the drafter's big unquantized linears
+_MTP_FP8_BAR = 0.03  # self-test bar: 0.02 is the qwen-tuned value and structurally rejects
+# every inkling linear (measured 0.0258-0.0265 across the board); the head's own
+# bar is 0.05 and its 0.0271 served the +26% c1 pair - the acceptance counters
+# (`vllm:spec_decode_num_accepted_tokens`, 1.48/step baseline) are the quality check
 _MTP_FP8_MIN_NUMEL = 16 << 20  # skip routers / small projections
 
 
@@ -78,7 +94,9 @@ def wanted() -> bool:
     return bool(
         os.environ.get(ENV_LM_HEAD, "").strip()
         or os.environ.get(ENV_DRAFT_VOCAB, "").strip()
+        or os.environ.get(ENV_MTP_LAYER, "").strip()
         or os.environ.get(ENV_MTP_FP8, "").strip()
+        or os.environ.get("MJOLNIR_DFLASH2_CANDIDATE_HEAD", "").strip()
     )
 
 
@@ -181,32 +199,57 @@ def fp8_linear(x: torch.Tensor, w8: torch.Tensor, scale: torch.Tensor, chunk: in
     return out.reshape(*shape[:-1], N)
 
 
+def w8a8_linear(x: torch.Tensor, w8: torch.Tensor, scale: torch.Tensor, chunk: int = 16384) -> torch.Tensor:
+    """W8A8: x (..., K) quantized per row to e4m3, then cuBLASLt's rowwise
+    scaled fp8 GEMM (tensor cores) against the per-row-quantized weight.
+
+    The head-shaped Triton kernel above is ~3x off bandwidth on LAYER shapes
+    (N = 5-17K, latency-bound: few tiles, no split-K); cuBLASLt's fp8 GEMM
+    measured 2.2x under bf16 cuBLAS on [6, 5120] x [5120, 17408] on the Thor.
+    Activations are quantized dynamically per row (M is small: the drafter
+    never sees more than max_num_seqs x (K+1) rows), so the extra activation
+    error is bounded and the acceptance gate re-measures it."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1])
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    M, _ = x2.shape
+    if M > ROW_CHUNK:  # absurd for the drafter; the dequant path is the safe fallback
+        return fp8_linear(x, w8, scale, chunk)
+    x8, xs = quantize_rows(x2)
+    out = torch._scaled_mm(
+        x8, w8.t(), scale_a=xs.view(-1, 1), scale_b=scale.view(1, -1).to(torch.float32), out_dtype=x.dtype
+    )
+    return out.reshape(*shape[:-1], -1)
+
+
 class Fp8HeadMethod:
     """Stands in for the lm_head's quant method: ``apply`` runs the fp8
     GEMM; everything else (``embedding`` for a tied head, attributes) goes
     to the original method."""
 
-    def __init__(self, base, w8: torch.Tensor, scale: torch.Tensor):
+    def __init__(self, base, w8: torch.Tensor, scale: torch.Tensor, gemm=fp8_linear):
         self._base = base
         self.w8 = w8
         self.scale = scale
+        self.gemm = gemm
 
     def apply(self, layer, x, bias=None):
-        out = fp8_linear(x, self.w8, self.scale)
+        out = self.gemm(x, self.w8, self.scale)
         return out + bias if bias is not None else out
 
     def __getattr__(self, name):
         return getattr(self._base, name)
 
 
-def _self_test(w: torch.Tensor, w8: torch.Tensor, scale: torch.Tensor) -> float:
-    """Relative error of the fp8 head vs bf16 on random activations."""
+def _self_test(w: torch.Tensor, w8: torch.Tensor, scale: torch.Tensor, gemm=fp8_linear) -> float:
+    """Relative error of the fp8 weight vs bf16 on random activations."""
     g = torch.Generator(device=w.device).manual_seed(0)
     x = torch.randn(4, w.shape[1], device=w.device, dtype=w.dtype, generator=g)
     rows = torch.arange(0, w.shape[0], max(1, w.shape[0] // ROW_CHUNK), device=w.device)[:ROW_CHUNK]
     ref = x.float() @ w.index_select(0, rows).float().t()  # a strided row sample: no full fp32 copy
     w8s = w8.view(torch.uint8).index_select(0, rows).view(torch.float8_e4m3fn)  # fp8 has no index_select kernel
-    got = fp8_linear(x, w8s, scale.index_select(0, rows)).float()
+    got = gemm(x, w8s, scale.index_select(0, rows)).float()
     return float((got - ref).norm() / ref.norm().clamp_min(1e-12))
 
 
@@ -221,6 +264,105 @@ def _is_tied(lm_head, model) -> bool:
         ):
             return True
     return False
+
+
+def _patch_dspark_fp8_head() -> None:
+    """Teach the Inkling2 model the fp8-swapped head.
+
+    The drafter aliases the target's ``lm_head`` and every consumer reads it
+    raw: ``compute_base_logits`` runs the declared-bf16 reference GEMM on
+    ``.weight``, ``refresh_derived_weights`` folds the markov head from the
+    same tensor, and — the subtle one — the target's own head projection
+    never reaches ``quant_method`` at all: inkling runs ``head_dtype=fp32``,
+    and the logits processor's non-native-dtype branch casts ``.weight``
+    itself, raising ``only supported for an unquantized lm_head`` for any
+    custom method. Once ``install_fp8_head`` frees the bf16 data, all three
+    read an empty (0,) tensor. Each consumer is re-pointed at the fp8 copy,
+    self-gating on the emptied weight so a bf16 / tied head takes the
+    original path unchanged; the fold dequantizes transiently (a one-time
+    ~2.6 GiB spike at attach, freed with it)."""
+    try:
+        from vllm.models.inkling2.nvidia.dspark import Inkling2DSparkModel
+        from vllm.models.inkling2.nvidia.model import Inkling2LogitsProcessor
+    except Exception:  # noqa: BLE001 - not an inkling model
+        return
+    if getattr(Inkling2DSparkModel, "_mjolnir_fp8_head", False):
+        return
+    orig_logits = Inkling2DSparkModel.compute_base_logits
+    orig_refresh = Inkling2DSparkModel.refresh_derived_weights
+    orig_apply_head = Inkling2LogitsProcessor._apply_head
+
+    def _swapped(lm_head) -> bool:
+        return bool(getattr(lm_head, "_mjolnir_fp8", False)) and lm_head.weight.numel() == 0
+
+    def compute_base_logits(self, hidden_states):
+        if _swapped(self.lm_head):
+            qm = self.lm_head.quant_method
+            return fp8_linear(hidden_states, qm.w8, qm.scale)
+        return orig_logits(self, hidden_states)
+
+    def refresh_derived_weights(self):
+        if not _swapped(self.lm_head):
+            return orig_refresh(self)
+        qm = self.lm_head.quant_method
+        w = (qm.w8.float() * qm.scale[:, None]).to(torch.bfloat16)
+        self.lm_head.weight.data = w  # transient bf16 for the fold's .double(); re-freed below
+        try:
+            return orig_refresh(self)
+        finally:
+            self.lm_head.weight.data = torch.empty(0, dtype=w.dtype, device=w.device)
+
+    def _apply_head(self, lm_head, hidden_states, embedding_bias):
+        if not _swapped(lm_head):
+            return orig_apply_head(self, lm_head, hidden_states, embedding_bias)
+        qm = lm_head.quant_method
+        # head_dtype parity with the fp32 path below: the projection lands in
+        # the head dtype (fp32 on inkling), the softcaps assume it.
+        out = fp8_linear(hidden_states, qm.w8, qm.scale)
+        if self.head_dtype is not None and self.head_dtype != out.dtype:
+            out = out.to(self.head_dtype)
+        if embedding_bias is not None:
+            out = out + embedding_bias.to(out.dtype)
+        return out
+
+    Inkling2DSparkModel.compute_base_logits = compute_base_logits
+    Inkling2DSparkModel.refresh_derived_weights = refresh_derived_weights
+    Inkling2LogitsProcessor._apply_head = _apply_head
+    Inkling2DSparkModel._mjolnir_fp8_head = True
+    _log.info("Mjolnir lm_head fp8: Inkling2 drafter + head projection patched for the fp8 head")
+
+
+def _patch_logits_processor_fp8_head() -> None:
+    """The same head_dtype fix for vLLM's base ``LogitsProcessor``.
+
+    A drafter that shares the target's head and asks for logits in another
+    dtype goes through ``LogitsProcessor._apply_head``'s non-native branch,
+    which casts ``.weight`` and refuses any custom quant method. DFlash2 is
+    one: its candidate pass (``get_top_k_tokens``) runs ``head_dtype=fp32``,
+    so with the fp8 head the engine died at startup ("A head_dtype different
+    from the model dtype is only supported for an unquantized lm_head"). Self-
+    gating like the Inkling2 override: only a swapped head (fp8, bf16 freed)
+    takes the fp8 GEMM, cast to the head dtype; every other head is untouched."""
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    if getattr(LogitsProcessor, "_mjolnir_fp8_head", False):
+        return
+    orig_apply_head = LogitsProcessor._apply_head
+
+    def _apply_head(self, lm_head, hidden_states, embedding_bias):
+        if not (getattr(lm_head, "_mjolnir_fp8", False) and lm_head.weight.numel() == 0):
+            return orig_apply_head(self, lm_head, hidden_states, embedding_bias)
+        qm = lm_head.quant_method
+        out = fp8_linear(hidden_states, qm.w8, qm.scale)
+        if self.head_dtype is not None and self.head_dtype != out.dtype:
+            out = out.to(self.head_dtype)
+        if embedding_bias is not None:
+            out = out + embedding_bias.to(out.dtype)
+        return out
+
+    LogitsProcessor._apply_head = _apply_head
+    LogitsProcessor._mjolnir_fp8_head = True
+    _log.info("Mjolnir lm_head fp8: LogitsProcessor head projection patched for the fp8 head")
 
 
 def install_fp8_head(lm_head, model=None) -> bool:
@@ -268,6 +410,8 @@ def install_fp8_head(lm_head, model=None) -> bool:
         err,
         freed,
     )
+    _patch_dspark_fp8_head()
+    _patch_logits_processor_fp8_head()
     return True
 
 
@@ -285,10 +429,17 @@ def install_fp8_linears(model) -> int:
     own path; every layer passes the same self-test as the head before it is
     touched, and the bf16 original is freed (the fp8 copy is the only
     consumer once loaded)."""
+    from vllm.model_executor.layers.linear import LinearBase
+
     n = 0
     for name, mod in model.named_modules():
         qm = getattr(mod, "quant_method", None)
         w = getattr(mod, "weight", None)
+        if not isinstance(mod, LinearBase):
+            # embeddings carry a quant_method and a big 2-D weight too, but
+            # their forward is a lookup on `.weight` - fp8-ing one emptied the
+            # shared embed and killed the boot ('weight' must be 2-D)
+            continue
         if qm is None or w is None or w.ndim != 2 or w.numel() < _MTP_FP8_MIN_NUMEL:
             continue
         if w.dtype not in (torch.bfloat16, torch.float16):
@@ -297,13 +448,20 @@ def install_fp8_linears(model) -> int:
             continue
         w8, scale = quantize_rows(w.data)
         err = _self_test(w.data, w8, scale)
-        if not err < 0.02:
+        if not err < _MTP_FP8_BAR:
             _log.warning("Mjolnir mtp fp8: %s self-test %.4f; left in bf16", name, err)
             continue
         mod.quant_method = Fp8HeadMethod(qm, w8, scale)
         mod._mjolnir_fp8_linear = True
-        w.data = torch.empty(0, dtype=w.dtype, device=w.device)
-        torch.cuda.empty_cache()
+        if type(model).__module__.startswith("vllm.models.inkling2"):
+            # the inkling draft's own forward reads `.weight` raw via
+            # ops/linear.linear (dspark.py:285->318) - the emptied tensor is
+            # 'weight must be 2-D' there; keep bf16 until the raw path is
+            # fp8-plumbed (the copies idle, harmless)
+            pass
+        else:
+            w.data = torch.empty(0, dtype=w.dtype, device=w.device)
+            torch.cuda.empty_cache()
         n += 1
         _log.info("Mjolnir mtp fp8: %s %s e4m3 per-row, self-test %.4f", name, tuple(w8.shape), err)
     return n
@@ -688,6 +846,69 @@ def install_draft_vocab(draft_model, ids: list[int], size: int | None = None) ->
 # ── the hook ────────────────────────────────────────────────────────────────
 
 
+# ── fp8 for the drafter's own Linear weights ────────────────────────────────
+
+
+def _drafter_linears(draft) -> list[tuple[str, object]]:
+    """The drafter's unquantized 2-D Linear modules except its lm_head.
+
+    The drafter model IS the MTP module (its transformer layer, the eh_proj
+    ``fc``, the pre-fc projections) — every weight here is re-read on every
+    draft step, so fp8 halves the drafter's per-step weight traffic. The
+    shared lm_head goes through install_fp8_head instead, and the embedding
+    has no quant_method, so both fall out of the filter."""
+    seen, out = set(), []
+    for name, mod in draft.named_modules():
+        if id(mod) in seen or name.split(".")[-1] == "lm_head":
+            continue
+        qm = getattr(mod, "quant_method", None)
+        w = getattr(mod, "weight", None)
+        # strict: an embedding (UnquantizedEmbeddingMethod) would pass a loose
+        # "Unquantized" check and get its weight freed under it — a boot crash
+        if qm is None or "UnquantizedLinearMethod" not in type(qm).__name__:
+            continue
+        if w is None or w.ndim != 2 or w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            continue
+        seen.add(id(mod))
+        out.append((name, mod))
+    return out
+
+
+def install_fp8_mtp_layer(draft) -> None:
+    """fp8 per-row the drafter's Linear weights (MJOLNIR_MTP_LAYER=fp8)."""
+    if getattr(draft, "_mjolnir_mtp_fp8", False):
+        return
+    done, saved, worst = 0, 0, 0.0
+    for name, mod in _drafter_linears(draft):
+        w = mod.weight.data
+        # cuBLASLt's fp8 GEMM needs K and N multiples of 16; anything else
+        # stays bf16 (none expected on qwen3_5, but never serve a crash)
+        if w.shape[0] % 16 or w.shape[1] % 16:
+            _log.warning("Mjolnir mtp layer fp8: %s shape %s not 16-divisible; left bf16", name, tuple(w.shape))
+            continue
+        w8, scale = quantize_rows(w)
+        err = _self_test(w, w8, scale, gemm=w8a8_linear)
+        if not err < 0.05:
+            _log.warning("Mjolnir mtp layer fp8: %s self-test rel. error %.4f; left bf16", name, err)
+            continue
+        mod.quant_method = Fp8HeadMethod(mod.quant_method, w8, scale, gemm=w8a8_linear)
+        mod._mjolnir_fp8 = True
+        mod.weight.data = torch.empty(0, dtype=w.dtype, device=w.device)  # the bf16 copy is dead weight
+        done += 1
+        saved += w.numel() * w.element_size()
+        worst = max(worst, err)
+    if done:
+        draft._mjolnir_mtp_fp8 = True
+        _log.info(
+            "Mjolnir mtp layer fp8: %d weights -> e4m3 per-row, %.2f GiB bf16 freed, worst self-test %.4f",
+            done,
+            saved / 2**30,
+            worst,
+        )
+    else:
+        _log.warning("Mjolnir mtp layer fp8: no eligible drafter weights found")
+
+
 def _lm_heads(model) -> list:
     seen, out = set(), []
     for name, mod in model.named_modules():
@@ -697,20 +918,123 @@ def _lm_heads(model) -> list:
     return out
 
 
+class _PlainHead(torch.nn.Module):
+    """The VT's private sliced head as a real Module: the drafter's lm_head slot is a registered child, and torch's setattr rejects non-Module assigns."""
+
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+
+
+def _patch_dspark_loader() -> None:
+    """Wrap the dspark model loader so the VT attr lands DURING load: the
+    speculator's own reduced-vocab arm (speculator.py, right after the loader
+    returns) then sees the K-wide world natively - the draft-logits cache, the
+    gumbel warmup shapes and the markov-fuse decision all consistent. The
+    post-load after_load path stays as the idempotent belt."""
+    try:
+        from vllm.v1.worker.gpu.spec_decode.dspark import speculator as spec_mod
+        from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+    except Exception:  # noqa: BLE001 - not a vLLM with the dspark proposer
+        return
+    if getattr(dspark_utils, "_mjolnir_vt_wrapped", False):
+        return
+
+    orig = dspark_utils.load_dspark_model
+
+    def load_dspark_model(target_model, vllm_config, **kw):
+        model = orig(target_model, vllm_config, **kw)
+        vocab_path = os.environ.get(ENV_DRAFT_VOCAB, "").strip()
+        if vocab_path and type(model).__name__ == "Inkling2DSparkModel":
+            try:
+                size = int(os.environ.get(ENV_DRAFT_VOCAB_SIZE, "0") or 0) or None
+                _install_dspark_draft_vocab(model, None, load_vocab(vocab_path), size)
+            except Exception as e:  # noqa: BLE001 - an experiment never breaks serving
+                _log.warning("Mjolnir draft vocab: not installed at load (%r)", e)
+        return model
+
+    dspark_utils.load_dspark_model = load_dspark_model
+    # the speculator imported the name at module import; rebind its copy too
+    spec_mod.load_dspark_model = load_dspark_model
+    dspark_utils._mjolnir_vt_wrapped = True
+    _log.info("Mjolnir draft vocab: the dspark loader wrapped for the load-time VT")
+
+
+def _install_dspark_draft_vocab(draft, spec, ids: list[int], size: int | None) -> bool:
+    """VT for the inkling DSpark drafter: no head of its own (has_own_lm_head False, it drafts via the target's head and a bare-weight GEMM), so the generic installer's logits_processor contract cannot hold. Instead: a PRIVATE row-sliced bf16 head (stock GEMM and markov fold run K-wide, untouched) + the framework's draft_id_to_target_id, with the dspark speculator's reduced-vocab scatter armed to match (the per-step path guards on the index, so a post-load arm sticks; markov-fuse interplay = one for the boot smoke). Runs before the fp8 walk: bf16 source."""
+    src = getattr(draft, "lm_head", None)
+    qm = getattr(src, "quant_method", None) if src is not None else None
+    if (
+        src is None
+        or getattr(src, "weight", None) is None
+        or src.weight.numel() == 0
+        or (qm is not None and "Unquantized" not in type(qm).__name__)
+    ):
+        _log.warning("Mjolnir draft vocab: no plain drafter head to slice; left as is")
+        return False
+    w = src.weight.data
+    if not getattr(draft, "_mjolnir_vt_done", False):
+        idx = torch.tensor(sorted(set(pad_vocab(ids, size, w.shape[0]))), dtype=torch.long, device=w.device)
+        draft.lm_head = _PlainHead(w.index_select(0, idx).contiguous())
+        # the framework consumes d2t as an OFFSET: the stock arm builds the
+        # scatter index as arange + d2t (= absolute target columns) and the
+        # rejection maps target = draft + d2t[draft]
+        draft.draft_id_to_target_id = idx - torch.arange(idx.shape[0], dtype=idx.dtype, device=idx.device)
+        draft._mjolnir_draft_vocab = int(idx.numel())
+        draft._mjolnir_vt_done = True
+        _log.info("Mjolnir draft vocab: inkling DSpark private head %d/%d rows", int(idx.numel()), int(w.shape[0]))
+    if (
+        spec is not None
+        and getattr(spec, "use_draft_logits", False)
+        and getattr(spec, "_d2t_scatter_index", None) is None
+    ):
+        # the inkling speculator override replaces load_draft_model WITHOUT
+        # super(), so the base arm (dspark speculator.py:166) never runs on
+        # inkling: build the exact same buffers here, idempotent on the
+        # None check. Without it the gumbel samples private-head ROW indexes
+        # that inkling's identity map consumes as target ids - the b24
+        # acceptance crater (2.513 -> 1.526 tokens/step, ITL 25.4 -> 43.5 ms).
+        d2t = draft.draft_id_to_target_id
+        spec._d2t_scatter_index = torch.arange(d2t.shape[0], device=d2t.device) + d2t
+        spec._draft_scatter_buf = torch.full(
+            (spec.max_num_reqs, spec.vocab_size),
+            float("-inf"),
+            dtype=spec.draft_logits_spec(spec.vllm_config)[0],
+            device=spec.device,
+        )
+        _log.info("Mjolnir draft vocab: d2t scatter armed, %d target columns", int(d2t.shape[0]))
+    return True
+
+
 def after_load(runner) -> None:
     """Apply the opted-in experiments to a loaded GPU model runner."""
     target = getattr(runner, "model", None)
     spec = getattr(runner, "speculator", None)
     draft = getattr(spec, "model", None) if spec is not None else None
     vocab_path = os.environ.get(ENV_DRAFT_VOCAB, "").strip()
-    if vocab_path and draft is not None:  # before fp8 may free the bf16 weight
+    if vocab_path and getattr(draft, "draft_vocab_ids", None) is not None:
+        # a drafter that loads its own reduced head from the same file
+        # (qwen4_exp: mjolnir.qwen4exp.draft_head) is already trimmed
+        _log.info("Mjolnir draft vocab: the drafter carries its own reduced head; left as is")
+    elif vocab_path and draft is not None:  # before fp8 may free the bf16 weight
         try:
             size = int(os.environ.get(ENV_DRAFT_VOCAB_SIZE, "0") or 0) or None
-            install_draft_vocab(draft, load_vocab(vocab_path), size)
+            ids = load_vocab(vocab_path)
+            if type(draft).__name__ == "Inkling2DSparkModel":
+                _install_dspark_draft_vocab(draft, spec, ids, size)
+            else:
+                install_draft_vocab(draft, ids, size)
         except Exception as e:  # noqa: BLE001 - an experiment never breaks serving
             _log.warning("Mjolnir draft vocab: not installed (%r)", e)
     elif vocab_path:
         _log.warning("Mjolnir draft vocab: %s set but this config has no drafter", ENV_DRAFT_VOCAB)
+    if os.environ.get("MJOLNIR_DFLASH2_CANDIDATE_HEAD", "").strip():  # before fp8 may free the bf16 head
+        try:
+            from .dflash2_head import install as install_candidate_head
+
+            install_candidate_head(draft)
+        except Exception as e:  # noqa: BLE001 - an experiment never breaks serving
+            _log.warning("Mjolnir dflash2 candidates: not installed (%r)", e)
     if os.environ.get(ENV_LM_HEAD, "").strip().lower() == "fp8":
         for model in (target, draft):
             if model is None:
@@ -726,6 +1050,13 @@ def after_load(runner) -> None:
             _log.info("Mjolnir mtp fp8: %d drafter linears quantized", n)
         except Exception as e:  # noqa: BLE001 - an experiment never breaks serving
             _log.warning("Mjolnir mtp fp8: not installed (%r)", e)
+    if os.environ.get(ENV_MTP_LAYER, "").strip().lower() == "fp8" and draft is not None:
+        try:
+            install_fp8_mtp_layer(draft)
+        except Exception as e:  # noqa: BLE001 - an experiment never breaks serving
+            _log.warning("Mjolnir mtp layer fp8: not installed (%r)", e)
+    elif os.environ.get(ENV_MTP_LAYER, "").strip().lower() == "fp8" and draft is None:
+        _log.warning("Mjolnir mtp layer fp8: %s set but this config has no drafter", ENV_MTP_LAYER)
     if torch.cuda.is_available():
         # hand the quantization temporaries back before vLLM profiles memory
         # for the KV cache (a cached-but-free block still counts as used)
@@ -753,3 +1084,4 @@ def install_hooks() -> None:
 
     cls.load_model = load_model
     cls._mjolnir_lmhead_hooked = True
+    _patch_dspark_loader()

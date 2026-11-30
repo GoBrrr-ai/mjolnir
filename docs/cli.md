@@ -8,7 +8,7 @@
 | [`mjolnir calibrate`](#mjolnir-calibrate) | Calibrate per-(layer, KV head, channel) K/V scales for the fp6 (e2m3) KV cache (or, with --draft-vocab, the drafter's vocabulary for VocabTrim). |
 | [`mjolnir grant-permissions`](#mjolnir-grant-permissions) | Check for — and, if missing, install — the NOPASSWD sudo grant the kernel benches use to clear the page cache. |
 | [`mjolnir drop-caches`](#mjolnir-drop-caches) | Clear the host page cache (`sysctl -w vm.drop_caches=3`) for a clean kernel-bench baseline. Uses the NOPASSWD grant (run `mjolnir grant-permissions` if it's missing); never prompts. |
-| [`mjolnir plot`](#mjolnir-plot) | Render every chart (PNGs in assets/benchmarks/, from the latest default `mjolnir verify` run of each stage + the e2e history). --readme also renders README.md and docs/**/*.md from their .md.j2 templates; --site builds the interactive GitHub Pages site. Everything is computed from the committed raw data. |
+| [`mjolnir plot`](#mjolnir-plot) | Render every chart (SVGs in assets/benchmarks/, from the latest default `mjolnir verify` run of each stage + the e2e history). --readme also renders README.md and docs/**/*.md from their .md.j2 templates; --site builds the interactive GitHub Pages site. Everything is computed from the committed raw data. |
 | [`mjolnir history`](#mjolnir-history) | Bench results at a glance: decode throughput (t/s) per recent run. |
 | [`mjolnir gc`](#mjolnir-gc) | Free the untracked exhaust: expired experiment runs, superseded perf dirs and verify logs — anything past the grace period that nothing cites. |
 | [`mjolnir version`](#mjolnir-version) | Print the version. |
@@ -42,6 +42,8 @@
 | [`mjolnir verify quant`](#mjolnir-verify-quant) | Accuracy per KV format: relative L2 error vs attention over unquantized KV. |
 | [`mjolnir verify ring`](#mjolnir-verify-ring) | KV ring depth (TMA → MMA stages) at every L. |
 | [`mjolnir verify prefetch`](#mjolnir-verify-prefetch) | TMA L2-prefetch distance sweep. |
+| [`mjolnir verify qsa`](#mjolnir-verify-qsa) | Qwen4 QSA readiness: the indexer decode (MQA 4x128 over the compressed pool) kernel-vs-emulator at every L — the MJOLNIR_ATTN_QSA probe. |
+| [`mjolnir verify qsagain`](#mjolnir-verify-qsagain) | QSA gather decision experiment: dense decode vs copy-selected-rows + the same kernel on the scratch, per L (the go/no-go for the gather path). |
 | [`mjolnir verify pdl`](#mjolnir-verify-pdl) | Programmatic dependent launch on/off (wall clock). |
 | [`mjolnir verify ab`](#mjolnir-verify-ab) | A/B any harness flag sets (ncu + wall clock). Default: the platform's own A/B — the Thor launch knobs (evict-first × PDL) / the Orin KV formats. |
 | [`mjolnir verify fp6prof`](#mjolnir-verify-fp6prof) | Full ncu profiles per KV format (bytes vs requests vs time, warp stalls). |
@@ -59,7 +61,7 @@
 | [`mjolnir autoresearch evaluate`](#mjolnir-autoresearch-evaluate) | Score the committed kernel: quick correctness + FlashInfer vs Mjolnir sweep; append the result and the fixed keep/park/discard decision to the ledger. |
 | [`mjolnir autoresearch ledger`](#mjolnir-autoresearch-ledger) | Show the ledger (newest last). |
 | [`mjolnir autoresearch status`](#mjolnir-autoresearch-status) | Best kept score, experiment counts, the current branch. |
-| [`mjolnir autoresearch chart`](#mjolnir-autoresearch-chart) | Re-render research/progress.png from the live ledger (or the newest exported run). |
+| [`mjolnir autoresearch chart`](#mjolnir-autoresearch-chart) | Re-render research/progress.svg from the live ledger (or the newest exported run). |
 | [`mjolnir autoresearch run`](#mjolnir-autoresearch-run) | Launch the loop: an OpenCode session with the `autoresearch` agent. |
 | [`mjolnir autoresearch export`](#mjolnir-autoresearch-export) | Snapshot the ledger into research/runs/&lt;tag&gt;/ (ledger.jsonl, ledger.tsv, SUMMARY.md) — commit that to keep the run's notebook with the repo. |
 | [`mjolnir litellm`](#mjolnir-litellm) | The LiteLLM proxy stack (proxy + postgres + redis) — independent of the vLLM server: 'litellm down' leaves vLLM running, and 'serve down' leaves the proxy up. Reads your template from the litellm data dir, ~/.local/share/mjolnir/litellm/ (see docker/litellm/). |
@@ -147,7 +149,7 @@ kernel-bench baseline. Uses the NOPASSWD grant (run
 
 ## `mjolnir plot`
 
-Render every chart (PNGs in assets/benchmarks/, from the
+Render every chart (SVGs in assets/benchmarks/, from the
 latest default `mjolnir verify` run of each stage + the e2e history).
 --readme also renders README.md and docs/**/*.md from their .md.j2
 templates; --site builds the interactive GitHub Pages site. Everything is
@@ -319,7 +321,7 @@ re-render at the end.
 
 | option | description | default |
 |---|---|---|
-| `--backends` | comma-separated legs: each is '&lt;config&gt;' (the --model/state model, served from --image), '&lt;image&gt;:&lt;config&gt;', '&lt;model&gt;/&lt;config&gt;' or '&lt;image&gt;:&lt;model&gt;/&lt;config&gt;' — available: mjolnir model list | `vllm/vllm-openai:v0.33.0:NVFP4,NVFP4_MJOLNIR_E2M3_LMH8_VT64K` |
+| `--backends` | comma-separated legs: each is '&lt;config&gt;' (the --model/state model, served from --image), '&lt;image&gt;:&lt;config&gt;', '&lt;model&gt;/&lt;config&gt;' or '&lt;image&gt;:&lt;model&gt;/&lt;config&gt;' — available: mjolnir model list | `vllm/vllm-openai:nightly-647a76866b4559a74e27d1c6b55fbffe85c07ce4:NVFP4,NVFP4_MJOLNIR_E2M3_LMH8_VT64K` |
 | `--depths` | context depths (tokens already in the KV); defaults to the 32K e2e scope — pass deeper values (e.g. 65536,131072) for deliberate deep-cell runs | `0,4096,8192,16384,32768` |
 | `--runs` |  | `6` |
 | `--repeat` |  | `1` |
@@ -349,7 +351,7 @@ result per config and suite.
 
 | option | description | default |
 |---|---|---|
-| `--backends` | comma-separated legs, as in 'bench ab': '&lt;config&gt;', '&lt;image&gt;:&lt;config&gt;', '&lt;model&gt;/&lt;config&gt;' or '&lt;image&gt;:&lt;model&gt;/&lt;config&gt;' (default: mjolnir_cli.legs) | `vllm/vllm-openai:v0.33.0:NVFP4,NVFP4_MJOLNIR,NVFP4_MJOLNIR_E2M3,NVFP4_MJOLNIR_E2M3_LMH8_VT64K` |
+| `--backends` | comma-separated legs, as in 'bench ab': '&lt;config&gt;', '&lt;image&gt;:&lt;config&gt;', '&lt;model&gt;/&lt;config&gt;' or '&lt;image&gt;:&lt;model&gt;/&lt;config&gt;' (default: mjolnir_cli.legs) | `vllm/vllm-openai:nightly-647a76866b4559a74e27d1c6b55fbffe85c07ce4:NVFP4,NVFP4_MJOLNIR,NVFP4_MJOLNIR_E2M3,NVFP4_MJOLNIR_E2M3_LMH8_VT64K` |
 | `--restart` / `--no-restart` | serve each leg (restarts the server; the GPU must be yours) — --no-restart measures the running server as one leg (pass its config with --backends) | --restart |
 | `--model` | the model (`vendor/Model`; default: the active one, `mjolnir model`) |  |
 | `--image` | image for bare-config legs |  |
@@ -370,9 +372,9 @@ the README (infographic + table).
 
 | option | description | default |
 |---|---|---|
-| `--official-image` | the upstream vLLM image (baseline) | `vllm/vllm-openai:v0.33.0` |
+| `--official-image` | the upstream vLLM image (baseline) | `vllm/vllm-openai:nightly-647a76866b4559a74e27d1c6b55fbffe85c07ce4` |
 | `--official-config` | config served on the official image (stock backends only) | `NVFP4` |
-| `--image` | the Mjolnir image | `narandill/mjolnir-vllm:v0.33.0` |
+| `--image` | the Mjolnir image | `narandill/mjolnir-vllm:v0.35.0rc0.dev` |
 | `--config` | config served on the Mjolnir image | `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` |
 | `--model` | the model (`vendor/Model`; default: the active one, `mjolnir model`) |  |
 | `--runs` | measured runs per cell | `6` |
@@ -487,7 +489,7 @@ never the remembered active image — that may be an older build.
 
 | option | description | default |
 |---|---|---|
-| `--tag` | image tag (default: narandill/mjolnir-vllm:v0.33.0 — the repo + the vLLM version the Dockerfile builds on) |  |
+| `--tag` | image tag (default: narandill/mjolnir-vllm:v0.35.0rc0.dev — the repo + the vLLM version the Dockerfile builds on) |  |
 | `--dry-run` | print what would run, run nothing | off |
 
 
@@ -536,7 +538,7 @@ detection confidence and one provenance line per source that probed.
 
 Kernel correctness + benchmarks (Mjolnir vs FlashInfer vs FA4 hd256), saved as raw data for the charts.
 
-Sub-commands: [`mjolnir verify correctness`](#mjolnir-verify-correctness), [`mjolnir verify sweep`](#mjolnir-verify-sweep), [`mjolnir verify hndsweep`](#mjolnir-verify-hndsweep), [`mjolnir verify kvfmt`](#mjolnir-verify-kvfmt), [`mjolnir verify quant`](#mjolnir-verify-quant), [`mjolnir verify ring`](#mjolnir-verify-ring), [`mjolnir verify prefetch`](#mjolnir-verify-prefetch), [`mjolnir verify pdl`](#mjolnir-verify-pdl), [`mjolnir verify ab`](#mjolnir-verify-ab), [`mjolnir verify fp6prof`](#mjolnir-verify-fp6prof), [`mjolnir verify timing`](#mjolnir-verify-timing), [`mjolnir verify profile`](#mjolnir-verify-profile), [`mjolnir verify spec`](#mjolnir-verify-spec), [`mjolnir verify kv-cache-size`](#mjolnir-verify-kv-cache-size), [`mjolnir verify vllm`](#mjolnir-verify-vllm), [`mjolnir verify bench`](#mjolnir-verify-bench), [`mjolnir verify all`](#mjolnir-verify-all), [`mjolnir verify show`](#mjolnir-verify-show), [`mjolnir verify list`](#mjolnir-verify-list).
+Sub-commands: [`mjolnir verify correctness`](#mjolnir-verify-correctness), [`mjolnir verify sweep`](#mjolnir-verify-sweep), [`mjolnir verify hndsweep`](#mjolnir-verify-hndsweep), [`mjolnir verify kvfmt`](#mjolnir-verify-kvfmt), [`mjolnir verify quant`](#mjolnir-verify-quant), [`mjolnir verify ring`](#mjolnir-verify-ring), [`mjolnir verify prefetch`](#mjolnir-verify-prefetch), [`mjolnir verify qsa`](#mjolnir-verify-qsa), [`mjolnir verify qsagain`](#mjolnir-verify-qsagain), [`mjolnir verify pdl`](#mjolnir-verify-pdl), [`mjolnir verify ab`](#mjolnir-verify-ab), [`mjolnir verify fp6prof`](#mjolnir-verify-fp6prof), [`mjolnir verify timing`](#mjolnir-verify-timing), [`mjolnir verify profile`](#mjolnir-verify-profile), [`mjolnir verify spec`](#mjolnir-verify-spec), [`mjolnir verify kv-cache-size`](#mjolnir-verify-kv-cache-size), [`mjolnir verify vllm`](#mjolnir-verify-vllm), [`mjolnir verify bench`](#mjolnir-verify-bench), [`mjolnir verify all`](#mjolnir-verify-all), [`mjolnir verify show`](#mjolnir-verify-show), [`mjolnir verify list`](#mjolnir-verify-list).
 
 
 <a id="mjolnir-verify-correctness"></a>
@@ -683,6 +685,47 @@ TMA L2-prefetch distance sweep.
 | `--plot` / `--no-plot` | re-render charts + README after saving (checkout only) | --no-plot |
 
 
+<a id="mjolnir-verify-qsa"></a>
+
+## `mjolnir verify qsa`
+
+Qwen4 QSA readiness: the indexer decode (MQA 4x128 over the
+compressed pool) kernel-vs-emulator at every L — the MJOLNIR_ATTN_QSA probe.
+
+| option | description | default |
+|---|---|---|
+| `--variants` | indexer KV formats to prove | `fp8 e2m3` |
+| `--batches` |  | `2` |
+| `--q-len` | MTP verify shape: 1 + drafts (ring caps at 4) | `5` |
+| `--image` | vLLM image (default: the active one, see `mjolnir image`) |  |
+| `--ls` | L values (default: 128 4096 8192 16384 32768 65536 131072 262144) |  |
+| `--dry-run` | print the docker commands, run nothing | off |
+| `--timeout` | per-container timeout (s); a hung kernel's container is killed | `180.0` |
+| `--save` / `--no-save` | write the raw result JSON | --save |
+| `--plot` / `--no-plot` | re-render charts + README after saving (checkout only) | --no-plot |
+
+
+<a id="mjolnir-verify-qsagain"></a>
+
+## `mjolnir verify qsagain`
+
+QSA gather decision experiment: dense decode vs copy-selected-rows +
+the same kernel on the scratch, per L (the go/no-go for the gather path).
+
+| option | description | default |
+|---|---|---|
+| `--batches` |  | `2` |
+| `--q-len` | 1 for the identity-comparable sweep; 5 for the MTP shape | `1` |
+| `--image` | vLLM image (default: the active one, see `mjolnir image`) |  |
+| `--ls` | L values (default: 128 4096 8192 16384 32768 65536 131072 262144) |  |
+| `--iters` | profiled iterations per point (ncu stages) | `50` |
+| `--gate` / `--no-gate` | wait for a clean window when the live vLLM server is up | --gate |
+| `--dry-run` | print the docker commands, run nothing | off |
+| `--timeout` | per-container timeout (s); a hung kernel's container is killed | `180.0` |
+| `--save` / `--no-save` | write the raw result JSON | --save |
+| `--plot` / `--no-plot` | re-render charts + README after saving (checkout only) | --no-plot |
+
+
 <a id="mjolnir-verify-pdl"></a>
 
 ## `mjolnir verify pdl`
@@ -783,6 +826,7 @@ Profile a decode workload per config (torch profiler): graph replays, eager kern
 | `--image` | vLLM image (default: the active one, see `mjolnir image`) |  |
 | `--dry-run` | print the docker commands, run nothing | off |
 | `--timeout` | seconds before a step is given up | `1800.0` |
+| `--serve-env` | extra serve container env KEY=VALUE, repeatable, last-wins (e.g. VLLM_USE_BREAKABLE_CUDAGRAPH=0) |  |
 | `--save` / `--no-save` | write the raw result JSON | --save |
 
 
@@ -957,7 +1001,7 @@ Best kept score, experiment counts, the current branch.
 
 ## `mjolnir autoresearch chart`
 
-Re-render research/progress.png from the live ledger (or the newest exported run).
+Re-render research/progress.svg from the live ledger (or the newest exported run).
 
 
 <a id="mjolnir-autoresearch-run"></a>

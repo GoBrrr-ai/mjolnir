@@ -159,13 +159,29 @@ arch family. Any change there must keep **both** fallbacks working:
   (Mjolnir, fp6 KV, MTP=5; the lm_head is already ModelOpt-quantized, so no
   LMH8), `NVFP4_MJOLNIR_E2M3_VT64K` (+ the calibrated 64K draft vocab) and
   `NVFP4_MJOLNIR_E2M3_LMH8_VT64K` (+ the fp8-quantized drafter head),
-  `NVFP4_MJOLNIR` (fp8 KV; the calibration config) and `NVFP4_DFLASH`
+  `NVFP4_MJOLNIR` (fp8 KV; the calibration config),
+  `NVFP4_MJOLNIR_W4A4` (opt-in: `NVFP4_MJOLNIR` with the routed experts served
+  W4A4 on the CuTe DSL MoE, `MJOLNIR_NVFP4_MOE_W4A4` in its `.env`) and `NVFP4_DFLASH`
   (native baseline: a production server's flags, fp8 KV, DFlash K=12,
   official image only). Production shape: 262K, one sequence, 0.45. Keep the
   Qwen3.8 extras (perf-mode, opt-level 3, 16K batching, TORCH_SDPA ViT,
   mamba align) out. #25 (VocabTrim on a quantized head adding ~40 GB at
   startup) predates the native-quant VT path — the LMH8_VT64K retest came up
   healthy. Open: a silent Thor hard hang with the E2M3 worker idle (#27).
+- **Configs** (`configs/nvidia/Qwen3.8-Flash-Next/`, `qwen4_exp`: 36 GDN + 12
+  QSA sparse-attention layers, MoE 512x10, hyperconnections, a PLE n-gram
+  table): `NVFP4_SFP8` (`nvidia/Qwen3.8-Flash-Next-NVFP4`, one sequence) and
+  `NVFP4_SFP8_C6` (6 sequences, 29.6 GB KV pool); `FP4LOCAL` / `FP4LOCAL_C6`
+  (`nvidia/Qwen3.8-Flash-Next-FP4-Local`: MXFP8 side layers as shipped, also
+  under the MXFP8 tactic pin; needs patch 64739, the CSF scales are upstream since
+  0.34). Stock QSA attention (no
+  Mjolnir kernel), BF16 KV, MTP=3, PIECEWISE graphs; everything else is the
+  `mjolnir.qwen4exp` stack switched on in the `.env` (PLE table on NVMe,
+  47K draft vocab + FP8 draft head, screened head, FP8 side layers and
+  hyperconnections; `docker/vllm-thor/PATCHES-qwen38-flash-next.md`). No
+  official-image baseline exists yet (stock 0.33 cannot load the PLE table on
+  Thor; 0.34's own `disk_offload` can, without the slot pool). Not yet run
+  through `mjolnir bench`.
 - **Platform layer (detection-first)**: no `platform set`/remembered state — every command
   resolves flag > `MJOLNIR_PLATFORM` env > two-source detection (`mjolnir platform` is
   read-only list/show with confidence + provenance). Config overlays
@@ -274,7 +290,9 @@ arch family. Any change there must keep **both** fallbacks working:
   stage + platform + model), `raw/accuracy/` (accuracy runs),
   `staging/` (gitignored: experiments, perf exhaust, superseded records),
   `history.jsonl` (one record per serving key), `logs/` (untracked).
-- `assets/benchmarks/` — generated charts (`*.png`, `manifest.json`).
+- `assets/benchmarks/` — generated charts (SVG: the verify/e2e/accuracy charts
+  and the opening infographics; `manifest.json`). The hero banners under
+  `assets/` stay JPEG (photographic composites).
 - `README.md.j2` (repo root) + `docs/templates/` — the templates (`pages/` + `kernel/`).
 - `docs/` — case study (`kernel/`), methodology, FAQ, stack research; index
   `docs/README.md`.
@@ -360,7 +378,7 @@ L slower than noise (FlashInfer outliers set aside; correctness required) and
 **parks** a structured sub-bar gain as tag `ar/parked/<sha>` — stackable into
 batches, never the reference (`research/program.md`, "Batches"). A run
 re-baselines at `init`; the current kernel measures ≈ 1.26× (generated docs).
-`research/progress.png` is rendered from the ledger by `mjolnir plot` / every
+`research/progress.svg` is rendered from the ledger by `mjolnir plot` / every
 `evaluate`.
 
 ### Releases
@@ -376,6 +394,57 @@ unless you want a jump), `docker-image.yml` (tag = the pinned vLLM version) and
 `docs/faq/releasing.md`.
 
 ## Open work
+- [x] **0.34.0 correctness + smoke — the bump proof (2026-11-17)**: base pinned
+      (`v0.34.0`, digest `e40eb982…` arm64), image builds clean; device gates
+      green (T9/T10/T11, T6 honestly skipped — the gdn pair is retired-0.33,
+      fi-update 7/7, dspark-noncausal 5/5, fp6-expand bit-exact 4/4);
+      `verify vllm` **39/39** (30 kernel tests + graph/eager/e2m3/lmh8 smokes).
+      The one real regression found+root-caused: **vLLM #63232 (0.34) passes
+      None for scalar-1 FA4 descales; the cute interface packs descales
+      positionally and only the SM90 branch materializes missing slots — the
+      is_fp8 path shifts K/V scales and corrupts the fp6 fallback's
+      attention** (period-1 token loops; the full bisect in PATCHES.md §"0.34
+      fp6 fallback regression"). Fix: `MjolnirImpl._descale` overrides with
+      the 0.33 never-None semantics — FA4 stays the fallback. Also en route:
+      the fi-fp6 patch's Python side
+      re-anchored to 0.7.3 (modules.py regenerated, `--fuzz=3`), prefill.cuh
+      fp6 arms mirrored to the 0.7.3 else-shape (`*_scale_smem_ptr` args),
+      the QSA-smoke import order (upstream `qsa`↔`model` pair), the
+      smoke's `MJOLNIR_SMOKE_BLOCK`/`MJOLNIR_PROBE` diagnostic hooks. The
+      0.34 e2e re-baseline (`bench e2e`, depths ≤32K) runs separately — the
+      Orin fp8/fp6 legs and the `verify spec` fused-draft c1 gate remain
+      open above.
+- [ ] **Upstream PR sweep (the post-0.34 watch, re-run at every bump)**:
+      work the list in `docker/vllm-thor/PATCHES.md` §Open upstream
+      watch — take #67571 (spec-decode dummy-run cap, merged 2026-11-16
+      post-cut) at the 0.35 re-audit; measure #60566 (screened lm_head)
+      against `MJOLNIR_LM_HEAD=fp8` before adopting; #53337/#44590 stay
+      take-at-a-bump (e2e contamination); re-check the GDN trio (FI
+      #7827, the vLLM selector follow-up, the in-tree CuTeDSL path
+      #65050) and re-test the retired gdn pair's c4 stagger on each;
+      retire/refresh the carry patches (#50885, the dspark/cg-gate pair)
+      at the bump that merges them.
+- [ ] **Qwen4 day-0 prep — branch `feat/qwen4-day0-prep` off
+      `feat/vllm-0.34.0` (queued; GPU-free only)**. Four bounded items, in
+      order:
+      1. `--engram-config` passthrough in the serve/config layer + the
+         `.env` switch pattern (day-0 Phase 0 mandates the flag when
+         `ple_layer_ids` is non-empty — today it's hand-typed JSON);
+      2. engram-aware memory ledger in `verify kv-cache-size` (the table's
+         home must count, or the Phase 3 numbers lie);
+      3. the c4-stagger A/B leg in `mjolnir-cli` `legs.py` — 4 concurrent
+         8K prefills mixed with decode, per GDN path (the day-0 Phase 4
+         mandatory check; pure bench config);
+      4. the CLOCK slot-pool **prototype only**: a `ple_cache.py` module
+         seam + host-side tests against the 0.34 `ple_layer.py`
+         interfaces (the pool itself is GPU-resident — only the index
+         and the tests are host-side, the NemoClaw design),
+         flag-gated, NOTICE §5 attribution in the header — parked
+         (`ar/parked/`) until the shape lock says `ple_layer_ids` is
+         non-empty. NO kernel-side work and NO productionization before
+         that gate; if the dense 27B ships PLE-less (or tiny), the whole
+         item dies cheap. Merge order: this branch lands after
+         `feat/vllm-0.34.0` passes its proof and merges.
 - [ ] **Headline kernel data**: `mjolnir verify bench` on the current kernel,
       commit `benchmarks/raw/verify/**`, re-render (the README shows "pending"
       for stages without a default run).
@@ -499,6 +568,42 @@ Plan (as probe-gated patches, same pattern as the shipped ones):
     (merged Jul 2026): graph-safe uniform multi-token decode; design statement
     confirms frozen plan_info depends only on (batch, total_rows, uniform_q_len)
     — the property our c1 regression fix relies on.
+- **0.34 bump — DONE (2026-11-16, `v0.34.0`=`62d4bc3c7`, branch
+  `feat/vllm-0.34.0`)**: base pinned (`vllm/vllm-openai:v0.34.0`, digest
+  lands when the hub mirror appears — the release images were not up at
+  the bump), 4 patches retired as base-covered (`49652` — the 0.34
+  speculator rework pins draft graph shapes via
+  `decode_query_lens={1: max_num_reqs}` + `specialize_spec_tokens` — see
+  PATCHES.md; the two sm_110 MoE gates #62133/#62275; qwen4-topk #56102),
+  6 re-anchored (`fa4-fp8kv` cute assert 907→987; `fused-draft-decode`
+  past the `qo_indptr_prefill` block; `fused-draft-t5` re-targeted to
+  `spec_decode/autoregressive/speculator.py::_run_fused_multi_step_decode`
+  — the fused machinery moved out of `target_dependent_ar`;
+  `qwen4-qsa-mjolnir` re-derived for the renamed `Qwen4ExpQSAImpl`, the
+  slim ctor and the kw-only `forward` — `qsa_impl.py` ports the
+  `forward_qsa`→`forward` surface and pulls seq lens from the indexer's
+  side metadata via the forward context), 5 untouched
+  (`50885`/`hd256-fp8`/`1cta`/`mjolnir-backend`/`dense` byte-stable).
+  FI 0.7.2.post1→0.7.3: the fp6 patch applies verbatim (4 of 5 files
+  byte-identical; `prefill.cuh` hunks all land, sentinels green).
+  vllm-flash-attn pin `b273a02`→`d8dca8f06c74`: the hd256 forward kernel
+  is byte-identical, `interface.py` churn is SM90-side only. No-GPU gate
+  green: 11/11 apply on the pristine tag, every `verify_patches` sentinel
+  passes, all 9 touched files py_compile. **The hub mirror landed
+  (2026-11-16 22:23Z; index `20fdb089…`, arm64 leaf `e40eb982…` — pinned
+  in the Dockerfile). Pending device work: the
+  0.34 image build, the serve smoke (qwen4 QSA
+  impl swap + `persistent_topk` on sm_110 now that #56102 landed), the
+  spec/cudagraph canaries, and the e2e re-baseline.**
+- `mjolnir/moew4a4.py` (`MJOLNIR_NVFP4_MOE_W4A4`) sits on private vLLM
+  internals: `ModelOptMixedPrecisionConfig._resolve_quant_algo` /
+  `.nvfp4_config`, the `ModelOptNvFp4FusedMoE(quant_config=…, moe_config=…)`
+  signature, the `w13_input_scale` / `w2_input_scale` names and
+  `process_weights_after_loading(layer)`. Re-checked against v0.34.0
+  (2026-11-17): all unchanged, as are `get_quant_method(layer, prefix)` and
+  `RoutedExperts`. Re-check them at every bump; a rename fails as an
+  `AttributeError` at model build that reads like a vLLM bug, not the hook
+  (smoke `NVFP4_MJOLNIR_W4A4`).
 
 ## Conventions
 - **New Thor patches** go in `docker/vllm-thor/patches/` (hand-adapted, **not**
@@ -535,6 +640,8 @@ Plan (as probe-gated patches, same pattern as the shipped ones):
   (`apply_patches.py`) and ships `LICENSE`, `NOTICE` and the patches in
   `/usr/share/doc/mjolnir/`.
 - **Commit style:** short, imperative, grouped by concern (see `git log`).
+- **DO NOT PUSH OR CREATE PRs AUTONOMOUSLY! EVER!** Commits stay local; `git push` and
+  any PR creation/review/comment happen only when the user asks for them by name.
 
 ## Pointers
 - The kernel case study: `docs/platforms/thor/README.md` (the `## Kernel`

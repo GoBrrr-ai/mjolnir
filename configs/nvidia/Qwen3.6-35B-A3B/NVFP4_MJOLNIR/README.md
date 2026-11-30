@@ -48,16 +48,19 @@ Mjolnir · fp8 KV, 1 request: best with **3 drafts** — 25.9 t/s per request, 3
 </details>
 
 <details>
-<summary>KV capacity</summary>
+<summary>Model quality (per suite)</summary>
 
-**Mjolnir · fp8 KV**: **1,998,478 tokens**, 9.8 requests at the full 200K context (vLLM's own estimate).
+| suite | score |
+|---|--:|
+| Tool calls | 90.2 |
+| Hard Mode | 74.1 |
 
 <details>
 <summary>How the % and × here are calculated</summary>
 
-- **KV tokens** and KV memory come from vLLM's own startup log ("GPU KV cache size", "Available KV cache memory") for the same model and memory budget.
-- **vs first** = this row's KV tokens ÷ the first row's (`1.33×` = 33% more tokens).
-- **fits @ L** = ⌊KV tokens ÷ (L + 2,048 prompt + 128 generated)⌋ — whole requests of the e2e bench's shape that fit at once (`max-num-seqs` ignored).
+- **Score** = points ÷ maximum points × 100, each scenario 2 (pass), 1 (partial) or 0 (fail); GSM8K / MMLU = accuracy in %; IFEval = prompt-level accuracy in %.
+- **(±)** = this row's score − the baseline row's score, in percentage **points**, not a relative change: 86.5 vs 88.0 is −1.5 points (a relative change would be −1.7%).
+- **n** = runs averaged (`--trials`); **completion** = the share of scenarios the endpoint answered — compare rows only at equal completion.
 
 </details><br />
 </details>

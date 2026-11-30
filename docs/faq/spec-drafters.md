@@ -141,3 +141,10 @@ Sources: [DSpark drafter (vLLM fork)](https://huggingface.co/Doopeworld/Qwen3.8-
 [DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2),
 [vLLM v0.32.0 model registry](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/model_executor/models/registry.py),
 [Speculative decoding on Jetson](https://www.jetson-ai-lab.com/tutorials/speculative-decoding/).
+
+## Inkling 2 Mini
+
+Inkling's DFlash2 drafter (`incoai/Inkling-2-Mini-DFlash2`) needs `thor-inkling2-dflash2.patch`
+and runs on FlashInfer like the Qwen one; its graphed draft also needs the non-causal guard in
+`thor-fused-draft-decode-fi-native-update.patch`. Config `NVFP4_FP8KV_DFLASH2`; the record:
+[`../inkling2-thor-dflash2.md`](../inkling2-thor-dflash2.md).
