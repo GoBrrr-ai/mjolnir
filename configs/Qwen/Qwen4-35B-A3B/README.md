@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-`Qwen/Qwen4-35B-A3B` — served as `Qwen/Qwen4-35B-A3B` — with 1
+`Qwen/Qwen4-35B-A3B` — served as `Qwen/Qwen4-35B-A3B` — with 2
 serving configs in `configs/Qwen/Qwen4-35B-A3B/`. Everything on this page is
 derived from the config tree and the raw results; there is no hand-written
 model prose (decision 7).
@@ -15,9 +15,11 @@ format) on each platform.
 | config | backend | thor | spark | orin |
 |---|---|---|---|---|
 | [`FP8_SFP8_DFLASH2_FG`](FP8_SFP8_DFLASH2_FG/README.md) | FP8_SFP8_DFLASH2_FG | ✅ | — | — |
+| [`NVFP4_SFP8_DFLASH2_FG`](NVFP4_SFP8_DFLASH2_FG/README.md) | NVFP4_SFP8_DFLASH2_FG | ✅ | — | — |
 
 
 - `FP8_SFP8_DFLASH2_FG` on thor: ✅ The Mjolnir kernel reads e4m3 KV natively on thor as its default dtype.
+- `NVFP4_SFP8_DFLASH2_FG` on thor: ✅ The Mjolnir kernel reads e4m3 KV natively on thor as its default dtype.
 
 
 ## Quickstart
