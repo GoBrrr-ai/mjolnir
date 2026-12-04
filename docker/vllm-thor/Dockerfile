@@ -122,6 +122,16 @@ COPY docker/vllm-thor/apply_patches.py docker/vllm-thor/verify_patches.py \
 RUN python3 apply_patches.py \
     && python3 verify_patches.py
 
+# ── Thor-tuned Triton fused-MoE tables (docker/vllm-thor/fused_moe_configs/) ─
+# vLLM's built-in config folder ships no sm_110 tables, so the Triton MoE falls
+# back to generic tiles. The tables go into that folder: a user table in
+# VLLM_TUNED_CONFIG_FOLDER (the CLI mounts <data>/kernels-cache) still wins.
+COPY docker/vllm-thor/fused_moe_configs/ /tmp/fused_moe_configs/
+RUN dst="$(python3 -c 'import importlib.util; print(importlib.util.find_spec("vllm").submodule_search_locations[0])')/model_executor/layers/fused_moe/configs" \
+    && test -d "$dst" \
+    && cp /tmp/fused_moe_configs/*.json "$dst/" \
+    && rm -rf /tmp/fused_moe_configs
+
 # ── Install the Mjolnir kernel (mjolnir-kernel, from this checkout) ─────────
 # A pure-Python package (CuTe DSL kernel + vLLM backend + runner). --no-deps:
 # torch / vllm / nvidia-cutlass-dsl / flashinfer are the base image's own.
@@ -178,6 +188,15 @@ touched = [
     "models/inkling2/nvidia/attention.py",
     "models/inkling2/nvidia/vision.py",
     "model_executor/kernels/linear/mxfp8/flashinfer.py",
+    # the Qwen4 MoE alias (thor-qwen4moe-alias)
+    "transformers_utils/config.py",
+    "model_executor/models/registry.py",
+    "model_executor/models/config.py",
+    "config/engram.py",
+    "parser/qwen4.py",
+    "parser/engine/registered_adapters.py",
+    # the Qwen4 DFlash2 taps + #71242 ring (thor-qwen4-dflash2-*)
+    "models/qwen4_exp/common/qsa_indexer.py",
 ]
 for rel in touched:
     py_compile.compile(str(root / rel), doraise=True)
@@ -189,6 +208,34 @@ import vllm.v1.core.kv_cache_utils
 import vllm.v1.core.kv_cache_coordinator
 import vllm.v1.core.single_type_kv_cache_manager
 print("imports OK, vllm", vllm.__version__)
+
+# The Qwen4 MoE alias (thor-qwen4moe-alias): the architecture resolves and the
+# qwen4 parsers load (import level, no GPU).
+from vllm.model_executor.models.registry import ModelRegistry
+from vllm.reasoning import ReasoningParserManager
+from vllm.tool_parsers import ToolParserManager
+
+assert "Qwen4MoeForConditionalGeneration" in ModelRegistry.get_supported_archs(), "qwen4_moe alias missing"
+ReasoningParserManager.get_reasoning_parser("qwen4")
+ToolParserManager.get_tool_parser("qwen4")
+print("qwen4_moe alias + qwen4 parsers OK")
+
+# The Qwen4 DFlash2 taps + #71242 ring (thor-qwen4-dflash2-*): the target is
+# an Eagle3 holder, the K=7 raw-key ring is 16 rows, K<=4 unchanged (import
+# level, no GPU; docker/vllm-thor/qwen4-dflash2/cpu_check.py runs the paths).
+from types import SimpleNamespace as _NS
+
+import vllm.models.qwen4_exp.nvidia.model as _q4
+from mjolnir.qwen4exp.dflash2 import spec_methods as _dflash2_methods
+from vllm.model_executor.models.interfaces import EagleModelMixin, supports_eagle3
+from vllm.models.qwen4_exp.common.qsa_indexer import QSARawKeyCache
+
+assert issubclass(_q4.Qwen4ExpModel, EagleModelMixin), "qwen4 DFlash2 taps missing"
+assert supports_eagle3(_q4.Qwen4ExpForCausalLM) and supports_eagle3(_q4.Qwen4ExpForConditionalGeneration)
+_ring = [QSARawKeyCache.get_block_size_alignment(_NS(compress_ratio=4), _NS(num_speculative_tokens=k)) for k in (1, 4, 7)]
+assert _ring == [8, 8, 16], f"QSA raw-key ring {_ring}"
+assert "dflash" not in _dflash2_methods({"mtp"}), "DFlash2 gate must be off without QWEN4EXP_DFLASH2"
+print("qwen4 DFlash2 taps + QSA ring OK")
 
 # The QSA impl-swap contract, checked at build time (the build host has
 # no GPU — this is an import-level signature/subclass assert only; the

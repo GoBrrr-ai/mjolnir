@@ -231,6 +231,27 @@ PATCH_ORDER = [
     # it. The pluggable-dtype registration itself ships in mjolnir.kvdtype
     # (entry point, no patch); stock-fallback reads expand to e4m3 (kvfp6).
     "thor-qwen4-qsa-fp6.patch",
+    # Qwen4 MoE (Qwen/Qwen4-35B-A3B, model_type qwen4_moe) as an alias of the
+    # qwen4_exp model code: the registration half of vLLM #71659 (registry,
+    # config adapter, the arch lists, the qwen4 reasoning/tool parsers), so
+    # every qwen4_exp patch above serves it unchanged. Files no other patch
+    # touches (config/vllm.py only by the retired async-sched-depth cherry) -
+    # order-independent. Inert for every other model; drop when the base
+    # carries #71659.
+    "thor-qwen4moe-alias.patch",
+    # A DFlash2 drafter on qwen4_exp (RadixArk/Qwen4-35B-A3B-Dflash2): the
+    # target captures the attention input (block_input, the gated HC mix) of
+    # layers target_layer_id + 1 as DFlash taps (SGLang's capture point) and
+    # becomes SupportsEagle3; the Qwen4Exp method allowlist admits 'dflash'
+    # only with QWEN4EXP_DFLASH2=1 (mjolnir.qwen4exp.dflash2). Diffed against
+    # every qwen4 patch above (nvidia/model.py; model_executor/models/config.py
+    # after the alias patch). Inert otherwise. docker/vllm-thor/qwen4-dflash2/.
+    "thor-qwen4-dflash2-taps.patch",
+    # vLLM #71242 verbatim: the QSA raw-key ring is next_power_of_2(4 + K)
+    # (16 at DFlash2's K = 7, was 12) and QSAIndexerBackend declares the ring
+    # LCM for block-size planning. K <= 4 keeps rings 4 / 8. Touches
+    # models/qwen4_exp/common/qsa_indexer.py only. Retire with the base bump.
+    "thor-qwen4-dflash2-qsa-ring.patch",
     # FlashInfer CUTLASS MXFP8 tactic pin by M bucket (MJOLNIR_MXFP8_TACTIC):
     # model_executor/kernels/linear/mxfp8/flashinfer.py, no other patch.
     "thor-mxfp8-tactic-sm110.patch",

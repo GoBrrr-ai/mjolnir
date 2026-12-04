@@ -45,7 +45,10 @@ HC_FP8_TARGET = (
 )
 _HC_FP8_RE = re.compile(HC_FP8_TARGET[len("re:") :])
 # Down (+inject) and up projections, quantized per kind: fp8_per_block needs
-# K % 128 == 0 (up has K=320), mxfp8 needs N % 32 == 0 (down has N=336).
+# K % 128 == 0 (Flash-Next up has K=320; Qwen4-35B-A3B up has K=256, so
+# fp8_per_block also fits there), mxfp8 needs N % 32 == 0 (Flash-Next down
+# has N=336; Qwen4-35B-A3B down has N=272 incl. the pad rows, so it must stay
+# fp8_per_block there).
 HC_DOWN_TARGET = (
     r"re:(.*\.)?model\.(layers\.\d+\.(attn|mlp)_hyper_connection"
     r"|hyper_connection_mixer)\.(input_mix_weight_down_block_inject|input_mix_weight_down)$"
@@ -101,6 +104,10 @@ def log_hc_fp8(model: torch.nn.Module) -> None:
     and after, and the GEMM kernel."""
     if not hc_fp8_enabled():
         return
+    if os.environ.get("QWEN4EXP_SKINNY_GEMM", "0") not in ("", "0"):
+        from .skinny_gemm import install_skinny_gemms
+
+        install_skinny_gemms(model)  # [skinny-gemm] decode-size kernels, before the line below
     down_fmt, up_fmt = _hc_formats()
     methods = {_FP8_METHODS[down_fmt]: down_fmt, _FP8_METHODS[up_fmt]: up_fmt}
     counts: dict[str, int] = {}

@@ -1,0 +1,237 @@
+# thor-qwen4moe-alias -- Qwen4 MoE (Qwen/Qwen4-35B-A3B, model_type qwen4_moe) on the
+# qwen4_exp model code: the registration half of vLLM #71659 (open), backported.
+# Qwen4MoeForConditionalGeneration resolves to Qwen4ExpForConditionalGeneration,
+# the qwen4_moe config parses as Qwen4ExpConfig, and the qwen4 reasoning/tool
+# parsers (the Qwen3 grammar + Qwen4's thinking-off and tool-call-start rules)
+# register. Inert for every other model. Not taken from #71659: the native
+# qwen4 renderer/tokenizer mode (configs use the checkpoint's tokenizer-compat
+# HF tokenizer + Jinja template), NVFP4 QSA KV (sm_100/103 only) and the
+# perf-only kernel changes. Drop when the base carries #71659.
+--- a/vllm/config/engram.py
++++ b/vllm/config/engram.py
+@@ -24,6 +24,7 @@
+     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
+     "Qwen4ExpForCausalLM": "ple_layer_ids",
+     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
++    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",  # THOR_QWEN4MOE_ALIAS
+ }
+ # Fields of models whose tables an Engram pool can split (`peer_group_size`).
+ _PEER_GROUP_FIELDS = {"engram_layer_ids"}
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -129,6 +129,7 @@
+         "MuseSparkForConditionalGeneration",
+         "Qwen4ExpForCausalLM",
+         "Qwen4ExpForConditionalGeneration",
++        "Qwen4MoeForConditionalGeneration",  # THOR_QWEN4MOE_ALIAS
+         "Qwen4ExpMTP",
+         "Step5ForCausalLM",
+         "Step5ForConditionalGeneration",
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -2268,7 +2268,11 @@
+             # spreads the table's vocab over the DP ranks, so they hold different rows.
+             or (
+                 config.model_config.architecture
+-                in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
++                in (
++                    "Qwen4ExpForCausalLM",
++                    "Qwen4ExpForConditionalGeneration",
++                    "Qwen4MoeForConditionalGeneration",  # THOR_QWEN4MOE_ALIAS
++                )
+                 and engram_config.dp_shared_memory
+                 and not engram_config.embedding_across_dp
+             )
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1987,6 +1987,8 @@
+     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+     "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
+     "Qwen4ExpForConditionalGeneration": (Qwen4ExpForConditionalGenerationConfig),
++    # THOR_QWEN4MOE_ALIAS (backport of vLLM #71659)
++    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+     "Qwen4ExpMTP": Qwen4ExpMTPConfig,
+     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
+     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -652,6 +652,11 @@
+         "vllm.models.qwen4_exp",
+         "Qwen4ExpForConditionalGeneration",
+     ),
++    # THOR_QWEN4MOE_ALIAS (backport of vLLM #71659)
++    "Qwen4MoeForConditionalGeneration": (
++        "vllm.models.qwen4_exp",
++        "Qwen4ExpForConditionalGeneration",
++    ),
+     "RForConditionalGeneration": ("rvl", "RForConditionalGeneration"),
+     "SkyworkR1VChatModel": ("skyworkr1v", "SkyworkR1VChatModel"),
+     "SmolVLMForConditionalGeneration": ("smolvlm", "SmolVLMForConditionalGeneration"),
+--- a/vllm/parser/engine/registered_adapters.py
++++ b/vllm/parser/engine/registered_adapters.py
+@@ -27,6 +27,7 @@
+ from vllm.parser.nemotron_v3 import NemotronV3Parser
+ from vllm.parser.plamo3 import Plamo3Parser
+ from vllm.parser.qwen3 import Qwen3Parser
++from vllm.parser.qwen4 import Qwen4Parser  # THOR_QWEN4MOE_ALIAS
+ from vllm.parser.ripple import RippleParser
+ from vllm.parser.seed_oss import SeedOssParser
+ from vllm.parser.step3p5 import Step3p5Parser
+@@ -93,6 +94,11 @@
+ ) = make_adapters(Qwen3Parser)
+ 
+ (
++    Qwen4ParserReasoningAdapter,
++    Qwen4ParserToolAdapter,
++) = make_adapters(Qwen4Parser)
++
++(
+     ZayaParserReasoningAdapter,
+     ZayaParserToolAdapter,
+ ) = make_adapters(ZayaParser)
+--- a/vllm/parser/qwen4.py
++++ b/vllm/parser/qwen4.py
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Qwen4 parser: the Qwen3 grammar with Qwen4's protocol rules.
++
++THOR_QWEN4MOE_ALIAS: verbatim from vLLM #71659 (vllm/parser/qwen4.py).
++
++- Qwen4's native encoder also disables thinking through `thinking=False` and
++  `reasoning_effort="off"`, which the Qwen3 parser (keyed on `enable_thinking`)
++  would miss and then misread the whole answer as reasoning.
++- Like the checkpoint's `parse_assistant_response_ids`, a tool call opens only
++  on the `<tool_call>` control token, so ordinary text spelling a call (e.g.
++  echoed user content) stays content.
++"""
++
++import dataclasses
++import functools
++from typing import TYPE_CHECKING
++
++from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
++from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
++
++if TYPE_CHECKING:
++    from vllm.entrypoints.openai.chat_completion.protocol import (
++        ChatCompletionRequest,
++    )
++    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
++    from vllm.tokenizers import TokenizerLike
++    from vllm.tool_parsers.abstract_tool_parser import Tool
++
++
++@functools.cache
++def qwen4_config(thinking: bool) -> ParserEngineConfig:
++    config = qwen3_config(
++        thinking,
++        name=Qwen4Parser.CONFIG_NAME,
++        turn_boundary_tokens=Qwen4Parser.TURN_BOUNDARIES,
++    )
++    # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
++    transitions = dict(config.transitions)
++    del transitions[(ParserState.CONTENT, "FUNC_PREFIX")]
++    return dataclasses.replace(config, transitions=transitions)
++
++
++class Qwen4Parser(Qwen3Parser):
++    CONFIG_NAME = "qwen4"
++
++    def __init__(
++        self,
++        tokenizer: "TokenizerLike",
++        tools: "list[Tool] | None" = None,
++        **kwargs,
++    ) -> None:
++        chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
++        # Same precedence as `Qwen4Renderer`: `thinking` overrides `enable_thinking`.
++        toggle = chat_kwargs.get("thinking", chat_kwargs.get("enable_thinking"))
++        effort = chat_kwargs.get("reasoning_effort")
++        thinking = toggle is not False and effort not in ("off", "none")
++        chat_kwargs["enable_thinking"] = thinking
++        kwargs["chat_template_kwargs"] = chat_kwargs
++        kwargs.setdefault("parser_engine_config", qwen4_config(thinking))
++        super().__init__(tokenizer, tools, **kwargs)
++
++    def adjust_request(
++        self, request: "ChatCompletionRequest | ResponsesRequest"
++    ) -> "ChatCompletionRequest | ResponsesRequest":
++        request = super().adjust_request(request)
++        # Qwen4's tokenizer is a slow (tiktoken) one, whose detokenizer by default
++        # joins special tokens to their neighbors with a space: `</think>391`
++        # would surface as content " 391". Keep an explicit caller choice.
++        if "spaces_between_special_tokens" not in request.model_fields_set:
++            request.spaces_between_special_tokens = False
++        return request
+--- a/vllm/reasoning/__init__.py
++++ b/vllm/reasoning/__init__.py
+@@ -169,6 +169,11 @@
+         "qwen3_engine_reasoning_parser",
+         "Qwen3ParserReasoningAdapter",
+     ),
++    # THOR_QWEN4MOE_ALIAS (backport of vLLM #71659)
++    "qwen4": (
++        "qwen4_engine_reasoning_parser",
++        "Qwen4ParserReasoningAdapter",
++    ),
+     "ripple": (
+         "ripple_engine_reasoning_parser",
+         "RippleParserReasoningAdapter",
+--- a/vllm/reasoning/qwen4_engine_reasoning_parser.py
++++ b/vllm/reasoning/qwen4_engine_reasoning_parser.py
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from vllm.parser.engine.registered_adapters import Qwen4ParserReasoningAdapter
++
++__all__ = ["Qwen4ParserReasoningAdapter"]
+--- a/vllm/tool_parsers/__init__.py
++++ b/vllm/tool_parsers/__init__.py
+@@ -222,6 +222,11 @@
+         "qwen3_engine_tool_parser",
+         "Qwen3EngineToolParser",
+     ),
++    # THOR_QWEN4MOE_ALIAS (backport of vLLM #71659)
++    "qwen4": (
++        "qwen4_engine_tool_parser",
++        "Qwen4EngineToolParser",
++    ),
+     "ripple": (
+         "ripple_engine_tool_parser",
+         "RippleEngineToolParser",
+--- a/vllm/tool_parsers/qwen4_engine_tool_parser.py
++++ b/vllm/tool_parsers/qwen4_engine_tool_parser.py
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from vllm.parser.engine.registered_adapters import Qwen4ParserToolAdapter
++
++
++class Qwen4EngineToolParser(Qwen4ParserToolAdapter):  # type: ignore[valid-type, misc]
++    structural_tag_model = "qwen_3_coder"
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -418,6 +418,20 @@
+             }
+             kwargs.setdefault("name_or_path", str(model))
+             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
++        elif model_type == "qwen4_moe":
++            from transformers import Qwen4ExpConfig
++
++            # THOR_QWEN4MOE_ALIAS (backport of vLLM #71659): Qwen4 MoE is the
++            # Qwen4Exp model under a new name. Temporary adapter until
++            # Transformers supports qwen4_moe configs.
++            for section in ("text", "vision"):
++                if f"{section}_config" in config_dict:
++                    config_dict[f"{section}_config"]["model_type"] = (
++                        f"qwen4_exp_{section}"
++                    )
++            config_dict["model_type"] = "qwen4_exp"
++            kwargs.setdefault("name_or_path", str(model))
++            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
+         elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
+             thinker_config = config_dict.pop("thinker_config")
+             kwargs.setdefault("name_or_path", str(model))

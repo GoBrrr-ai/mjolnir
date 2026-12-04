@@ -4,10 +4,12 @@ The switch defaults to off, which leaves the stock behaviour unchanged.
 
 ``QWEN4EXP_SIDE_FP8=1`` ([side-fp8])
     Online FP8 for the target model's dense side layers that a ModelOpt
-    MIXED_PRECISION checkpoint leaves in BF16 (GDN in/out, QSA qkv/o and
-    indexer, shared expert; side_fp8_target()). A no-op when the checkpoint
-    already quantizes them (FP4-Local ships them as MXFP8). Changes target
-    outputs slightly.
+    MIXED_PRECISION checkpoint (Flash-Next NVFP4, RadixArk Qwen4 NVFP4) or a
+    block-FP8 checkpoint with ``modules_to_not_convert`` (Qwen/Qwen4-*-FP8,
+    quant config ``fp8``) leaves in BF16 (GDN in/out, QSA qkv/o and indexer,
+    shared expert; side_fp8_target()). A no-op when the checkpoint already
+    quantizes them (FP4-Local ships them as MXFP8). Changes target outputs
+    slightly.
 ``QWEN4EXP_SIDE_FP8_SKIP`` ([side-fp8])
     Kinds to keep in BF16. vLLM 0.34's Qwen4ExpQSAAttention fuses the indexer
     projection into the qkv_proj GEMM only when both resolve to the same quant
@@ -86,6 +88,22 @@ _SIDE_CHECKPOINT_NAME = re.compile(
 )
 
 
+# Checkpoint quant configs whose side layers can be BF16: ModelOpt
+# MIXED_PRECISION (quantized_layers lists what it quantizes) and block FP8
+# (Fp8Config; ignored_layers = modules_to_not_convert lists what it keeps).
+SIDE_FP8_QUANT_CONFIGS = ("modelopt_mixed", "fp8")
+# The checkpoint names an fp8 config must keep BF16 for the switch to act
+# (Qwen/Qwen4-35B-A3B-FP8 lists all of them per layer).
+_SIDE_FP8_IGNORED_KINDS = (
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.out_proj",
+    "self_attn.q_proj",
+    "self_attn.o_proj",
+    "mlp.shared_expert.down_proj",
+)
+
+
 def maybe_quantize_side_layers(quant_config: QuantizationConfig | None) -> bool:
     """[side-fp8] Compose stock online FP8 onto the target's checkpoint quant
     config for the BF16 dense side layers (QWEN4EXP_SIDE_FP8). Returns whether
@@ -93,12 +111,25 @@ def maybe_quantize_side_layers(quant_config: QuantizationConfig | None) -> bool:
     if not _enabled("QWEN4EXP_SIDE_FP8"):
         return False
     name = None if quant_config is None else quant_config.get_name()
-    if name != "modelopt_mixed":
+    if name not in SIDE_FP8_QUANT_CONFIGS:
         logger.info(
-            "[side-fp8] QWEN4EXP_SIDE_FP8 is a no-op: it needs a ModelOpt MIXED_PRECISION checkpoint, this one is %s.",
+            "[side-fp8] QWEN4EXP_SIDE_FP8 is a no-op: it needs a ModelOpt MIXED_PRECISION or block-FP8 checkpoint, this one is %s.",
             name,
         )
         return False
+    if name == "fp8":
+        # Qwen/Qwen4-*-FP8: everything is FP8 except modules_to_not_convert
+        # (Fp8Config.ignored_layers). A side kind that is not listed there is
+        # quantized by the checkpoint, and an online target would requantize it.
+        ignored = getattr(quant_config, "ignored_layers", None) or []
+        kept = {m.group(1) for m in map(_SIDE_CHECKPOINT_NAME.search, ignored) if m}
+        missing = sorted(set(_SIDE_FP8_IGNORED_KINDS) - kept)
+        if missing:
+            logger.info(
+                "[side-fp8] QWEN4EXP_SIDE_FP8 is a no-op: the FP8 checkpoint quantizes side layers itself (%s not in modules_to_not_convert).",
+                ", ".join(missing),
+            )
+            return False
     quantized_layers = getattr(quant_config, "quantized_layers", None) or {}
     already = sorted(k for k in quantized_layers if _SIDE_CHECKPOINT_NAME.search(k))
     if already:

@@ -28,4 +28,9 @@ else:
 if importlib.util.find_spec("torch") is None:
     # the host-torch qsa suites: no GPU and no CUTLASS, but still torch —
     # which plain CI does not install; collect-nothing there too.
-    collect_ignore += ["test_qsa.py", "test_qsa_gather.py", "test_qsa_impl_capture.py"]
+    collect_ignore += [
+        "test_qsa.py",
+        "test_qsa_gather.py",
+        "test_qsa_impl_blocks.py",
+        "test_qsa_impl_capture.py",
+    ]
