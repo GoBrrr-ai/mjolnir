@@ -48,3 +48,36 @@ def test_unsupported_warmup_count_refused(w):
 
 def test_default_warmups_match_what_runs():
     assert inspect.signature(benchy.run_perf).parameters["warmup_runs"].default == 1
+
+
+def _settings_with(tmp_path, monkeypatch, yaml_text: str) -> Settings:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml_text)
+    monkeypatch.setattr(Settings, "config_path", property(lambda self: cfg))
+    return Settings()
+
+
+def test_no_config_tokenizer_keeps_benchys_default(tmp_path, monkeypatch):
+    s = _settings_with(tmp_path, monkeypatch, "model: org/m\n")
+    cmd = benchy.build_command(["llama-benchy"], s, 6, 1, True, [0], [1], 2048, 128, Path("o.json"), None)
+    assert "--tokenizer" not in cmd
+
+
+def test_config_tokenizer_maps_to_the_host_hf_cache(tmp_path, monkeypatch):
+    # Qwen4 serves tokenizer-compat/ from the HF cache: llama-benchy must count
+    # tokens with it, at the host path the container's download dir mounts.
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    monkeypatch.setenv("MJOLNIR_HF_CACHE", str(hub))
+    rel = "models--Qwen--Qwen4-35B-A3B-FP8/snapshots/abc/tokenizer-compat"
+    s = _settings_with(
+        tmp_path, monkeypatch, f"model: Qwen/Qwen4-35B-A3B-FP8\ntokenizer: /data/models/huggingface/{rel}\n"
+    )
+    cmd = benchy.build_command(["llama-benchy"], s, 6, 1, True, [0], [1], 2048, 128, Path("o.json"), None)
+    assert cmd[cmd.index("--tokenizer") + 1] == str(hub / rel)
+
+
+def test_config_tokenizer_outside_the_cache_passes_through(tmp_path, monkeypatch):
+    s = _settings_with(tmp_path, monkeypatch, "model: org/m\ntokenizer: org/tok\n")
+    cmd = benchy.build_command(["llama-benchy"], s, 6, 1, True, [0], [1], 2048, 128, Path("o.json"), None)
+    assert cmd[cmd.index("--tokenizer") + 1] == "org/tok"

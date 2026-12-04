@@ -116,6 +116,46 @@ def test_side_fp8_noop_cases(sf, monkeypatch, cfg):
     assert cfg.online_quantization_config is None
 
 
+# Qwen/Qwen4-35B-A3B-FP8 (quant_method fp8, block 128x128): the side layers are
+# listed in modules_to_not_convert (Fp8Config.ignored_layers), per layer.
+_QWEN4_FP8_IGNORED = [
+    f"model.language_model.layers.{i}.{kind}"
+    for i in (0, 3)
+    for kind in (
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj",
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "self_attn.indexer.index_qk_proj",
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+    )
+] + ["mtp.layers.0.self_attn.q_proj", "lm_head"]
+
+
+def _fp8_cfg(ignored):
+    return types.SimpleNamespace(get_name=lambda: "fp8", ignored_layers=ignored, online_quantization_config=None)
+
+
+def test_side_fp8_composes_on_a_block_fp8_checkpoint(sf, monkeypatch):
+    monkeypatch.setenv("QWEN4EXP_SIDE_FP8", "1")
+    cfg = _fp8_cfg(_QWEN4_FP8_IGNORED)
+    assert sf.maybe_quantize_side_layers(cfg) is True
+    (args,) = cfg.online_quantization_config.args
+    assert args.kwargs == {"targets": {sf.side_fp8_target(): "fp8_per_block"}}
+
+
+def test_side_fp8_noop_when_the_fp8_checkpoint_quantizes_side_layers(sf, monkeypatch):
+    monkeypatch.setenv("QWEN4EXP_SIDE_FP8", "1")
+    cfg = _fp8_cfg([n for n in _QWEN4_FP8_IGNORED if "linear_attn.out_proj" not in n])
+    assert sf.maybe_quantize_side_layers(cfg) is False
+    assert cfg.online_quantization_config is None
+
+
 def test_side_fp8_refuses_next_to_quantization_config(sf, monkeypatch):
     monkeypatch.setenv("QWEN4EXP_SIDE_FP8", "1")
     with pytest.raises(ValueError, match="--quantization-config"):

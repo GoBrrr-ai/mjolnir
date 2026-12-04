@@ -15,6 +15,12 @@
  ],
  "accuracy-categories": [
   {
+   "dark": "assets/benchmarks/thor/Qwen4-35B-A3B/accuracy-categories.svg",
+   "model": "Qwen/Qwen4-35B-A3B",
+   "platform": "thor",
+   "stage": "accuracy"
+  },
+  {
    "dark": "assets/benchmarks/thor/Qwen3.6-35B-A3B/accuracy-categories.svg",
    "model": "nvidia/Qwen3.6-35B-A3B",
    "platform": "thor",
@@ -40,6 +46,12 @@
   }
  ],
  "accuracy-suites": [
+  {
+   "dark": "assets/benchmarks/thor/Qwen4-35B-A3B/accuracy-suites.svg",
+   "model": "Qwen/Qwen4-35B-A3B",
+   "platform": "thor",
+   "stage": "accuracy"
+  },
   {
    "dark": "assets/benchmarks/thor/Qwen3.6-35B-A3B/accuracy-suites.svg",
    "model": "nvidia/Qwen3.6-35B-A3B",

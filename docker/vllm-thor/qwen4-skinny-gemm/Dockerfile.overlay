@@ -1,0 +1,2 @@
+FROM narandill/mjolnir-vllm:v0.35.0rc0.dev-qwen4-df
+COPY hc_fp8.py skinny_gemm.py /usr/local/lib/python3.14/dist-packages/mjolnir/qwen4exp/

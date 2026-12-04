@@ -20,6 +20,23 @@ Scope of v1 (deliberate):
 Everything else (indexer scores, top-k, the K/V cache write, the output
 gate application contract) stays stock: the impl subclasses the stock
 impl and only overrides ``forward``.
+
+Two stock selection APIs are served (wired by ``thor-qwen4-qsa-mjolnir``;
+today's 0.35 base uses the token API, the block API is ready for a base
+that carries vLLM #71659, where that patch gets re-anchored):
+- token API (0.34/0.35): the impl reads ``layer.topk_indices_buffer``,
+  request-relative token indices plus a trailing count column;
+- block API (the Qwen4 MoE base, vLLM #71659 and later): the layer passes
+  ``block_indices`` (``[rows, block_topk]`` complete compressed-block ids,
+  -1 padded) and ``positions`` (each row's query position) to
+  ``impl.forward``; the row attends those blocks plus the open group's
+  causal tail (``ops/qsa_indexer.qsa_selected_tokens``). The open group is
+  added here as block ``(position + 1) // ratio`` clipped to the row's own
+  length ``position + 1``. With an FP8 cache that base hands over FP8 Q
+  (unit scale); it is widened to BF16 losslessly (every e4m3 value is a
+  BF16 value) for the runner's BF16-Q path.
+Every extra keyword the stock ``forward`` takes is passed through to it
+unchanged on every fallback.
 """
 
 from __future__ import annotations
@@ -63,6 +80,38 @@ def _geometry_key(layer, page_size: int, device: torch.device) -> tuple:
         layer.kv_cache_dtype,
         str(device),
     )
+
+
+def block_selection_rows(block_indices: torch.Tensor, positions: torch.Tensor, num_tokens: int, ratio: int):
+    """Block API: (T, <=W) int32 sorted-unique block ids per query row plus
+    each row's own length (position + 1), on the host.
+
+    The selected complete blocks, and the open group's block
+    (position + 1) // ratio when the row has a tail; ``effective_seq_lens``
+    clips that block to the row length, so it covers exactly the stock
+    kernel's causal tail (``qsa_indexer.qsa_selected_tokens``). None when a
+    row is inert (padding: position < 0, or nothing selected)."""
+    ids = block_indices[:num_tokens].cpu().tolist()
+    pos = positions[:num_tokens].cpu().tolist()
+    rows: list[list[int]] = []
+    lens: list[int] = []
+    width = 0
+    for row in range(num_tokens):
+        seq_len = int(pos[row]) + 1
+        if seq_len <= 0:
+            return None
+        blocks = {int(b) for b in ids[row] if b >= 0}
+        if seq_len % ratio:
+            blocks.add(seq_len // ratio)
+        if not blocks:
+            return None
+        rows.append(sorted(blocks))
+        lens.append(seq_len)
+        width = max(width, len(blocks))
+    sel = torch.full((num_tokens, max(1, width)), -1, dtype=torch.int32)
+    for row, blocks in enumerate(rows):
+        sel[row, : len(blocks)] = torch.tensor(blocks, dtype=torch.int32)
+    return sel, torch.tensor(lens, dtype=torch.int32)
 
 
 _IMPL_CLASS: type | None = None
@@ -272,6 +321,7 @@ def build_impl_class() -> type:
                 token_to_req: torch.Tensor,
                 use_prefill_config: bool,
                 output_gate: torch.Tensor,
+                **stock_kw,
             ):
                 """The stock impl, with the fp6 pool made legible to it.
 
@@ -296,6 +346,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
                 from mjolnir import kvfp6
 
@@ -330,6 +381,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
                 pairs = sorted((r, p) for r, pages in touched.items() for p in pages)
                 bt_host = attn_metadata.block_table.cpu()
@@ -368,6 +420,7 @@ def build_impl_class() -> type:
                     token_to_req=token_to_req,
                     use_prefill_config=use_prefill_config,
                     output_gate=output_gate,
+                    **stock_kw,
                 )
 
             def forward(
@@ -381,14 +434,21 @@ def build_impl_class() -> type:
                 token_to_req: torch.Tensor,
                 use_prefill_config: bool,
                 output_gate: torch.Tensor,
+                **stock_kw,
             ) -> torch.Tensor:
                 num_tokens = attn_metadata.num_actual_tokens
+                # Block API (Qwen4 MoE base): the selection arrives as block ids
+                # + positions; the token API reads the shared topk buffer.
+                block_indices = stock_kw.get("block_indices")
+                positions = stock_kw.get("positions")
+                block_api = block_indices is not None and positions is not None
                 # 0.34 main QSA metadata is slim (no seq_lens): the per-request
                 # lens live on the indexer's side metadata, reachable through
                 # the forward context under the indexer cache's key - the same
-                # lookup the owner layer does in _run_qsa.
-                indexer_md = _indexer_metadata(layer)
-                if indexer_md is None:
+                # lookup the owner layer does in _run_qsa. The block API needs
+                # only the rows' own positions.
+                indexer_md = None if block_api else _indexer_metadata(layer)
+                if indexer_md is None and not block_api:
                     _note_fallback("indexer metadata unavailable")
                     return self._stock_forward(
                         layer,
@@ -399,8 +459,9 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
-                num_reqs = int(indexer_md.seq_lens.shape[0])
+                num_reqs = None if block_api else int(indexer_md.seq_lens.shape[0])
                 # Guards → the stock Triton path. Prefill/verify/mixed batches
                 # have per-row selections the single scratch plan can't express;
                 # bf16 caches are not a kernel format.
@@ -411,7 +472,7 @@ def build_impl_class() -> type:
                     reason = "prefill/mixed step"
                 elif self.kv_cache_dtype not in ("fp8", "fp8_e4m3") and self._fp6 is None:
                     reason = f"cache dtype {self.kv_cache_dtype}"
-                elif query.dtype != torch.bfloat16:
+                elif query.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
                     reason = f"query dtype {query.dtype}"
                 elif num_tokens > self._max_num_seqs:
                     # verify rows are scratch sequences too (one per query
@@ -430,6 +491,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
                 key_cache, value_cache = self._split_cache(kv_cache)
                 if key_cache.ndim != 4:
@@ -443,6 +505,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
                 if self._fp6 is None and self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
                     key_cache = key_cache.view(torch.float8_e4m3fn)
@@ -467,6 +530,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
                 dev = key_cache.device
                 spec = self._spec
@@ -477,18 +541,34 @@ def build_impl_class() -> type:
                 # bake into a captured graph — this path is eager-only by design
                 if torch.cuda.is_current_stream_capturing():
                     _note_fallback("cuda graph capture (per-step selection indices)")
-                    # the graphs split AROUND this layer (eager-break): the
-                    # capture pass needs legal shapes, not values -- the eager
-                    # path writes the real output at replay. The doctor's
-                    # host copies are illegal mid-capture (unpinned CPU).
-                    output.zero_()
-                    return output
-                sel = self._selection_rows(layer, num_tokens)
-                # per-row sequence lens, the stock kernel's own expansion
-                # (qsa.py: seq_lens.index_select(0, token_to_req)): a verify
-                # row attends with its request's len; the eff/plan/bt below
-                # are per-row from here on, one scratch seq per query row.
-                seq_lens_cpu = indexer_md.seq_lens.cpu()[token_to_req[:num_tokens].cpu().to(torch.int64)]
+                    # Under capture the stock (graph-safe) kernel runs: in a
+                    # breakable PIECEWISE graph this layer is an eager break and
+                    # the eager path writes the real output at replay; in a FULL
+                    # graph (incl. the drafter's FULL decode graphs) no eager
+                    # break exists, so whatever is captured here IS replayed --
+                    # a zero-fill would replay zeros (silently wrong attention).
+                    # The doctor's host copies are illegal mid-capture.
+                    return self._stock_forward(
+                        layer,
+                        query,
+                        kv_cache,
+                        attn_metadata,
+                        output,
+                        token_to_req=token_to_req,
+                        use_prefill_config=use_prefill_config,
+                        output_gate=output_gate,
+                        **stock_kw,
+                    )
+                if block_api:
+                    picked = block_selection_rows(block_indices, positions, num_tokens, self._spec.ratio)
+                    sel, seq_lens_cpu = picked if picked is not None else (None, None)
+                else:
+                    sel = self._selection_rows(layer, num_tokens)
+                    # per-row sequence lens, the stock kernel's own expansion
+                    # (qsa.py: seq_lens.index_select(0, token_to_req)): a verify
+                    # row attends with its request's len; the eff/plan/bt below
+                    # are per-row from here on, one scratch seq per query row.
+                    seq_lens_cpu = indexer_md.seq_lens.cpu()[token_to_req[:num_tokens].cpu().to(torch.int64)]
                 if sel is None:
                     _note_fallback("empty selection row")
                     return self._stock_forward(
@@ -500,6 +580,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
                 eff = qsa.effective_seq_lens(sel, seq_lens_cpu, spec)
                 if int(eff.min()) <= 0:
@@ -513,6 +594,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
 
                 # ---- runner + scratch (shared across layers, grow-on-demand) --
@@ -572,6 +654,10 @@ def build_impl_class() -> type:
 
                 bt_host = attn_metadata.block_table[:num_reqs].cpu()
                 bt_rows = bt_host[token_to_req[:num_tokens].cpu().to(torch.int64)]
+                if query.dtype == torch.float8_e4m3fn:
+                    # the block-API base's unit-scale FP8 Q: every e4m3 value
+                    # is exact in BF16, the runner's Q input
+                    query = query.to(torch.bfloat16)
                 src, dst, sbt, _pages_max = qsa.scratch_plan(
                     sel, seq_lens_cpu, bt_rows, spec, page_size, scratch_page_size=kernel_ps
                 )
@@ -625,6 +711,7 @@ def build_impl_class() -> type:
                         token_to_req=token_to_req,
                         use_prefill_config=use_prefill_config,
                         output_gate=output_gate,
+                        **stock_kw,
                     )
 
                 plan = runner.plan(eff.tolist(), num_tokens, 1, sbt_dev, eff_dev, causal=False)

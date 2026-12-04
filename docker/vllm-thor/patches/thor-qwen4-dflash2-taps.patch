@@ -1,0 +1,115 @@
+# thor-qwen4-dflash2-taps -- a DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) on the
+# qwen4_exp target. Qwen4ExpModel captures DFlash taps: the attention input
+# (block_input, the gated HC mix) of each aux layer = target_layer_id + 1,
+# SGLang's capture point; Qwen4ExpForCausalLM gains SupportsEagle3 (the VL
+# class has it). The Qwen4Exp method allowlist admits 'dflash' only with
+# QWEN4EXP_DFLASH2=1 (mjolnir.qwen4exp.dflash2). Inert otherwise: no aux layers
+# are set unless a drafter reads them. Notes: docker/vllm-thor/qwen4-dflash2/NOTES.md.
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -33,11 +33,13 @@
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,  # [qwen4-dflash2]
+     HasInnerState,
+     IsHybrid,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
+     SupportsHCSP,
++    SupportsEagle3,  # [qwen4-dflash2]
+     SupportsLoRA,
+     SupportsMRoPE,
+     SupportsPP,
+@@ -333,6 +335,7 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_hidden_states: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -366,6 +369,10 @@
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_hidden_states is not None:
++            # [qwen4-dflash2] A DFlash tap: this layer's attention input (the
++            # gated HC mix of the normed streams), SGLang's capture point.
++            aux_hidden_states.append(block_input)
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -449,7 +456,7 @@
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [qwen4-dflash2] aux taps
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -607,6 +614,10 @@
+         block_output = None
+         injection = None
+         last_layer = None
++        # [qwen4-dflash2] set_aux_hidden_state_layers() fills the tap layers
++        # (DFlash target_layer_ids + 1); empty unless a drafter reads them.
++        aux_layers = self.aux_hidden_state_layers
++        aux_hidden_states: list[torch.Tensor] = []
+         if self.start_layer < self.end_layer:
+             self._start_layer_ple_prefetch(
+                 self.layers[self.start_layer],
+@@ -633,6 +644,7 @@
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_hidden_states=aux_hidden_states if layer_idx in aux_layers else None,
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -700,6 +712,8 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:  # [qwen4-dflash2]
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -749,6 +763,7 @@
+ class Qwen4ExpForCausalLM(
+     nn.Module,
+     HasInnerState,
++    SupportsEagle3,  # [qwen4-dflash2] (the VL class has it from Qwen3-VL)
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1642,14 +1642,18 @@
+         if multimodal_config is not None and multimodal_config.language_model_only:
+             _strip_qwen4_exp_mrope(vllm_config.model_config)
+         spec_config = vllm_config.speculative_config
+-        if spec_config is not None and spec_config.method not in {
+-            "mtp",
+-            "ngram",
+-            "ngram_gpu",
+-        }:
++        spec_methods = {"mtp", "ngram", "ngram_gpu"}
++        if spec_config is not None and spec_config.method == "dflash":
++            # [qwen4-dflash2] QWEN4EXP_DFLASH2=1 admits a DFlash drafter that
++            # reads the target's attention-input taps (mjolnir.qwen4exp.dflash2).
++            from mjolnir.qwen4exp.dflash2 import spec_methods as _dflash2_methods
++
++            spec_methods = _dflash2_methods(spec_methods)
++        if spec_config is not None and spec_config.method not in spec_methods:
+             raise NotImplementedError(
+                 "Qwen4Exp speculative decoding supports only its native MTP "
+                 "checkpoint and linear n-gram proposers"
++                " (a DFlash drafter: QWEN4EXP_DFLASH2=1)"
+             )
+ 
+ 

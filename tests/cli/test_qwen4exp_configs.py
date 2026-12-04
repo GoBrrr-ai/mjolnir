@@ -11,8 +11,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-MODEL_DIR = Path(__file__).resolve().parents[2] / "configs" / "nvidia" / "Qwen3.8-Flash-Next"
-CONFIGS = sorted(p.parent for p in MODEL_DIR.glob("*/config.yaml"))
+CONFIGS_ROOT = Path(__file__).resolve().parents[2] / "configs"
+MODEL_DIR = CONFIGS_ROOT / "nvidia" / "Qwen3.8-Flash-Next"
+# Qwen4 MoE serves on the same qwen4_exp stack (thor-qwen4moe-alias).
+QWEN4_DIR = CONFIGS_ROOT / "Qwen" / "Qwen4-35B-A3B"
+CONFIGS = sorted(p.parent for d in (MODEL_DIR, QWEN4_DIR) for p in d.glob("*/config.yaml"))
 
 
 def _env(config_dir: Path) -> dict[str, str]:
@@ -37,5 +40,6 @@ def test_ple_cache_comes_with_disk_offload(config_dir):
 
 
 def test_one_served_name_per_model_dir():
-    names = {yaml.safe_load((d / "config.yaml").read_text())["served-model-name"] for d in CONFIGS}
-    assert names == {"nvidia/Qwen3.8-Flash-Next"}
+    for model_dir, name in ((MODEL_DIR, "nvidia/Qwen3.8-Flash-Next"), (QWEN4_DIR, "Qwen/Qwen4-35B-A3B")):
+        dirs = [d for d in CONFIGS if d.parent == model_dir]
+        assert {yaml.safe_load((d / "config.yaml").read_text())["served-model-name"] for d in dirs} == {name}

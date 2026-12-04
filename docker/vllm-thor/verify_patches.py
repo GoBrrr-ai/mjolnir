@@ -56,6 +56,13 @@ FIXES: dict[str, list[tuple[str, str]]] = {
             "v1/attention/backends/flashinfer.py",
             "and not vllm_config.attention_config.use_non_causal",
         ),
+        # nor for any parallel (block) drafter, causal or not: its 1 + K
+        # queries are never the single-token decode the update advances (the
+        # causal Qwen4-35B-A3B DFlash2 replayed a stale plan, 0.0 acceptance)
+        (
+            "v1/attention/backends/flashinfer.py",
+            "and vllm_config.speculative_config.speculator_config.parallel_drafting",
+        ),
     ],
     "thor fused draft-decode: T5 work-plan refresh on the FULL-graph replay path": [
         # The FULL branch of _run_fused_multi_step_decode must rebuild the
@@ -366,6 +373,12 @@ FIXES: dict[str, list[tuple[str, str]]] = {
             "models/qwen4_exp/nvidia/mtp.py",
             "THOR_QWEN4_DRAFT_HEAD",
         ),
+        # the import the head build needs: no longer a base context line on
+        # 0.35, so a fuzzed apply dropped it (NameError at MTP init)
+        (
+            "models/qwen4_exp/nvidia/mtp.py",
+            "from vllm.distributed import get_pp_group  # [draft-head]",
+        ),
         # used: the drafter scores the reduced head and scatters it
         (
             "models/qwen4_exp/nvidia/mtp.py",
@@ -436,6 +449,47 @@ FIXES: dict[str, list[tuple[str, str]]] = {
         (
             "v1/worker/gpu/spec_decode/autoregressive/speculator.py",
             "if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL or draft_full_cg",
+        ),
+    ],
+    "thor qwen4moe alias: Qwen4 MoE on the qwen4_exp code, backport of #71659 (THOR_QWEN4MOE_ALIAS)": [
+        # the config adapter (without it the qwen4_moe checkpoint cannot parse)
+        (
+            "transformers_utils/config.py",
+            'elif model_type == "qwen4_moe":',
+        ),
+        # the architecture resolves to the qwen4_exp class
+        (
+            "model_executor/models/registry.py",
+            '"Qwen4MoeForConditionalGeneration": (',
+        ),
+        # the hybrid-cache contract (mamba page size, mrope strip, MTP-only spec)
+        (
+            "model_executor/models/config.py",
+            '"Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,',
+        ),
+        # the engram (PLE) field map - engram-config is refused without it
+        (
+            "config/engram.py",
+            '"Qwen4MoeForConditionalGeneration": "ple_layer_ids",',
+        ),
+        # the parsers: defined and registered
+        ("parser/qwen4.py", "class Qwen4Parser(Qwen3Parser):"),
+        ("parser/engine/registered_adapters.py", ") = make_adapters(Qwen4Parser)"),
+        ("reasoning/__init__.py", '"Qwen4ParserReasoningAdapter",'),
+        ("tool_parsers/__init__.py", '"Qwen4EngineToolParser",'),
+    ],
+    "thor qwen4 DFlash2 taps + method gate (THOR_QWEN4_DFLASH2)": [
+        # the tap (the attention input of an aux layer) and the Eagle3 holder
+        ("models/qwen4_exp/nvidia/model.py", "aux_hidden_states.append(block_input)"),
+        ("models/qwen4_exp/nvidia/model.py", "class Qwen4ExpModel(nn.Module, EagleModelMixin)"),
+        # 'dflash' admitted behind QWEN4EXP_DFLASH2 (mjolnir.qwen4exp.dflash2)
+        ("model_executor/models/config.py", "_dflash2_methods"),
+    ],
+    "71242 QSA raw-key ring rounded to a power of two (THOR_QWEN4_DFLASH2_QSA_RING)": [
+        ("models/qwen4_exp/common/qsa_indexer.py", "def get_block_size_alignment"),
+        (
+            "models/qwen4_exp/common/qsa_indexer.py",
+            "next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)",
         ),
     ],
     "thor MXFP8 CUTLASS tactic pin by M bucket (THOR_MXFP8_TACTIC)": [

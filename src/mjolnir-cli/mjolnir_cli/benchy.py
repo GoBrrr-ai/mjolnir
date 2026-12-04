@@ -34,7 +34,7 @@ import sys
 import time
 from pathlib import Path
 
-from mjolnir_cli.config import Settings
+from mjolnir_cli.config import Settings, config_field, host_hf_hub
 from mjolnir_cli import dockerctl, retention
 from mjolnir_cli.gate import server_load, wait_for_idle
 from mjolnir_cli import history as hist
@@ -57,6 +57,22 @@ def find_benchy() -> list[str]:
     raise BenchError(
         "llama-benchy not found. Install it once:\n  uv tool install llama-benchy\n(or: pipx install llama-benchy)"
     )
+
+
+def bench_tokenizer(s: Settings) -> str | None:
+    """The tokenizer llama-benchy counts prompt and output tokens with: the
+    config's ``tokenizer`` when it names one (a checkpoint whose own tokenizer
+    vLLM cannot serve, e.g. Qwen4's tiktoken remote code), mapped from the
+    container's HF download dir to the host cache it is mounted from; None
+    keeps llama-benchy's default (the served model name)."""
+    tok = config_field(s.config_path, "tokenizer")
+    if not tok:
+        return None
+    prefix = dockerctl.HF_DOWNLOAD_DIR + "/"
+    if tok.startswith(prefix):
+        hub = host_hf_hub() or s.data_dir / "models" / "huggingface"
+        return str(Path(hub) / tok.removeprefix(prefix))
+    return tok
 
 
 def build_command(
@@ -106,6 +122,9 @@ def build_command(
         cmd += ["--no-warmup"]
     if api_key:
         cmd += ["--api-key", api_key]
+    tokenizer = bench_tokenizer(s)
+    if tokenizer:
+        cmd += ["--tokenizer", tokenizer]
     return cmd
 
 

@@ -9,15 +9,18 @@ diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/
  from collections.abc import Iterable
  
  import regex as re
-@@ -24,6 +25,7 @@
+@@ -22,8 +23,10 @@
+ 
+ from vllm import envs
  from vllm.config import VllmConfig, replace, set_current_vllm_config
- from vllm.distributed import get_pp_group
++from vllm.distributed import get_pp_group  # [draft-head]
  from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 +from vllm.logger import init_logger
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
-@@ -63,6 +65,13 @@
+@@ -62,6 +65,13 @@
      get_qsa_topk_buffer_width,
  )
  
@@ -31,7 +34,7 @@ diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/
  
  def _remap_ignored_layers(
      ignored_layers: list[str],
-@@ -167,6 +176,11 @@
+@@ -166,6 +176,11 @@
                      }
                  )
              )
@@ -43,7 +46,7 @@ diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/
  
      draft_vllm_config = replace(
          vllm_config,
-@@ -247,6 +261,10 @@
+@@ -246,6 +261,10 @@
                  )
                  for idx in range(self.num_mtp_layers)
              )
@@ -54,8 +57,8 @@ diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/
          self.fused_shared_expert_layers = get_fused_shared_expert_layers(
              self,
              Qwen4ExpSparseMoeBlock,
-@@ -456,6 +474,27 @@
-             self.lm_head = PPMissingLayer()
+@@ -441,6 +460,27 @@
+             )
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
 +        # [draft-head] Reduced draft vocabulary (MJOLNIR_DRAFT_VOCAB): its own
@@ -82,7 +85,7 @@ diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
          )
-@@ -486,7 +525,17 @@
+@@ -471,7 +511,17 @@
      def compute_logits(
          self, hidden_states: torch.Tensor, spec_step_idx: int = 0
      ) -> torch.Tensor | None:
@@ -101,7 +104,7 @@ diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
          def remap_weight_names():
-@@ -494,6 +543,17 @@
+@@ -479,6 +529,17 @@
                  remapped_name = _remap_mtp_weight_name(name)
                  if remapped_name is not None:
                      yield remapped_name, weight
