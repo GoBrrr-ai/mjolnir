@@ -89,17 +89,6 @@ def hc_fp8_quant_config(prefix: str) -> OnlineQuantizationConfig | None:
     return _hc_quant_config(*_hc_formats())
 
 
-def load_hc_pad(linear: torch.nn.Module, rows: int) -> None:
-    """Load zeros into the merged down+inject layer's alignment pad rows (its last
-    logical shard, never in the checkpoint). The online loader then sees every
-    row loaded and quantizes at load, and the 128-row scale block that holds the
-    pad never takes its amax from uninitialized memory."""
-    weight = linear.weight
-    zeros = torch.zeros(rows, weight.shape[1], dtype=weight.dtype, device="cpu")
-    weight.weight_loader(weight, zeros, len(linear.output_sizes) - 1)
-    linear.hc_fp8_pad_rows = rows
-
-
 def _hc_kind(name: str) -> str:
     """e.g. mlp_hyper_connection.input_mix_weight_up, hyper_connection_mixer.…"""
     parts = name.split(".")
@@ -126,7 +115,7 @@ def log_hc_fp8(model: torch.nn.Module) -> None:
         k = module.input_size_per_partition
         kind = _hc_kind(name)
         counts[kind] = counts.get(kind, 0) + 1
-        bf16 += 2 * (n - getattr(module, "hc_fp8_pad_rows", 0)) * k
+        bf16 += 2 * (n - getattr(module, "padding_size", 0)) * k  # the base zeroes/skips its pad rows
         fp8 += _fp8_bytes(fmt, n, k)
         kernel = getattr(quant_method, "kernel", None) or getattr(quant_method, "fp8_linear", None)
         kernels.add(type(kernel).__name__)

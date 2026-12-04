@@ -2,7 +2,7 @@ diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backen
 index 9b556c9a0..685b95d32 100755
 --- a/vllm/v1/attention/backends/flashinfer.py
 +++ b/vllm/v1/attention/backends/flashinfer.py
-@@ -1134,6 +1134,36 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+@@ -1134,6 +1134,44 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
          self.paged_kv_last_page_len = CpuGpuBuffer(
              max_num_reqs, dtype=torch.int32, device=self.device, pin_memory=False
          )
@@ -22,6 +22,10 @@ index 9b556c9a0..685b95d32 100755
 +        # update never touches - a FULL replay would read the capture-time plan
 +        # (Inkling DFlash2 at c2: 0.008 acceptance) - so the speculator must
 +        # rebuild the draft metadata before every replay.
++        # Nor with any parallel (block) drafter, causal or not: its 1 + K
++        # queries per request are never the single-token decode the update
++        # advances (it returns early), so the same stale plan follows (the
++        # causal Qwen4-35B-A3B DFlash2 on the FI decode wrapper: 0.0).
 +        self.supports_draft_decode_metadata_update = (
 +            self.supports_draft_decode_metadata_update
 +            or (
@@ -29,6 +33,10 @@ index 9b556c9a0..685b95d32 100755
 +                and self.dcp_world_size == 1
 +                and not self.use_trtllm_decode_attention
 +                and not vllm_config.attention_config.use_non_causal
++                and not (
++                    vllm_config.speculative_config is not None
++                    and vllm_config.speculative_config.speculator_config.parallel_drafting
++                )
 +            )
 +        )
 +        # Persistent live references to the draft decode's advancing GPU

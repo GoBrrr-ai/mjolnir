@@ -56,6 +56,13 @@ FIXES: dict[str, list[tuple[str, str]]] = {
             "v1/attention/backends/flashinfer.py",
             "and not vllm_config.attention_config.use_non_causal",
         ),
+        # nor for any parallel (block) drafter, causal or not: its 1 + K
+        # queries are never the single-token decode the update advances (a
+        # causal DFlash-family drafter replayed a stale plan, 0.0 acceptance)
+        (
+            "v1/attention/backends/flashinfer.py",
+            "and vllm_config.speculative_config.speculator_config.parallel_drafting",
+        ),
     ],
     "thor fused draft-decode: T5 work-plan refresh on the FULL-graph replay path": [
         # The FULL branch of _run_fused_multi_step_decode must rebuild the
@@ -365,6 +372,12 @@ FIXES: dict[str, list[tuple[str, str]]] = {
         (
             "models/qwen4_exp/nvidia/mtp.py",
             "THOR_QWEN4_DRAFT_HEAD",
+        ),
+        # the import the head build needs: no longer a base context line on
+        # 0.35, so a fuzzed apply dropped it (NameError at MTP init)
+        (
+            "models/qwen4_exp/nvidia/mtp.py",
+            "from vllm.distributed import get_pp_group  # [draft-head]",
         ),
         # used: the drafter scores the reduced head and scatters it
         (
