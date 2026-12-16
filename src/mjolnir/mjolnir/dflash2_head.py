@@ -11,8 +11,13 @@ replaces only that pass with a two-stage one:
    ``MJOLNIR_DFLASH2_CANDIDATE_VOCAB``, first ``..._VOCAB_SIZE``, default
    65536, +0.15 GB) gives the top ``2 x top_k`` ids;
 2. rescore: those ids' BF16 rows (a gather of 32 rows per draft row) are
-   multiplied in fp32, and the top ``top_k`` of them are returned with these
-   exact values (in the head dtype, as the stock pass does).
+   multiplied in fp32 by default, then the best ``top_k`` are returned in
+   the stock pass's logits dtype before scaling.
+
+On Thor, ``MJOLNIR_DFLASH2_BF16_RESCORE=1`` uses a BF16 batched row-vector
+product for BF16 inputs, weights and logits. The original FP32 product
+can round differently from the full BF16 projection on shared ids and
+trip the value check. Both paths must pass the same startup checks.
 
 The candidate ids are full target-vocabulary ids (the selector codebooks and
 the draft-logits cache are indexed by them) and the unary values are the
@@ -43,6 +48,7 @@ from . import lmhead
 _log = logging.getLogger("vllm.mjolnir")
 
 ENV = "MJOLNIR_DFLASH2_CANDIDATE_HEAD"  # fp8 | vt
+ENV_BF16_RESCORE = "MJOLNIR_DFLASH2_BF16_RESCORE"
 ENV_VOCAB = "MJOLNIR_DFLASH2_CANDIDATE_VOCAB"  # vt: a mjolnir.draft_vocab/1 file
 ENV_VOCAB_SIZE = "MJOLNIR_DFLASH2_CANDIDATE_VOCAB_SIZE"  # vt: kept ids (default 65536)
 SHORTLIST = 2  # shortlist width = SHORTLIST x top_k
@@ -91,7 +97,8 @@ def _shortlist_topk(scores: torch.Tensor, k: int) -> torch.Tensor:
 class CandidateHead:
     """The two-stage candidate pass (see the module docstring)."""
 
-    def __init__(self, lm_head, lp, top_k: int, w8, scale, kept_ids=None):
+    def __init__(self, lm_head, lp, top_k: int, w8, scale, kept_ids=None, *, bf16_rescore: bool = False):
+        self.bf16_rescore = bf16_rescore
         self.lm_head = lm_head  # the shared BF16 head: read live, never copied
         self.lp = lp
         self.top_k = top_k
@@ -107,8 +114,17 @@ class CandidateHead:
         if self.kept_ids is not None:
             sl = self.kept_ids[sl]
         rows = w.index_select(0, sl.reshape(-1)).view(*sl.shape, -1)  # [M, width, K]
-        exact = torch.bmm(rows.float(), h.float().unsqueeze(-1)).squeeze(-1)  # [M, width] fp32
         head_dtype = self.lp.head_dtype
+        if (
+            self.bf16_rescore
+            and hidden_states.dtype == w.dtype == torch.bfloat16
+            and head_dtype in (None, torch.bfloat16)
+        ):
+            # Same operand order as the stock hidden @ weight.T. Avoid
+            # expanding the gathered [M, width, K] rows to FP32.
+            exact = torch.bmm(h[:, None, :], rows.transpose(1, 2))[:, 0]
+        else:
+            exact = torch.bmm(rows.float(), h.float().unsqueeze(-1)).squeeze(-1)
         if head_dtype is None or head_dtype == hidden_states.dtype:
             exact = exact.to(hidden_states.dtype)  # the stock pass's logits dtype
         values, sel = torch.topk(exact, self.top_k, dim=-1, sorted=True)
@@ -206,7 +222,14 @@ def install(draft) -> bool:
         src = w[:vocab]
     w8, scale = lmhead.quantize_rows(src)
     del src
-    head = CandidateHead(lm_head, lp, int(sel.top_k), w8, scale, kept)
+    bf16_rescore = (
+        os.environ.get(ENV_BF16_RESCORE) == "1"
+        and w.dtype == torch.bfloat16
+        and lp.head_dtype in (None, w.dtype)
+        and w.is_cuda
+        and torch.cuda.get_device_capability(w.device) == (11, 0)
+    )
+    head = CandidateHead(lm_head, lp, int(sel.top_k), w8, scale, kept, bf16_rescore=bf16_rescore)
     orig = draft.compute_candidates
     worst_overlap, worst_diff = 1.0, 0.0
     for rows in (7, 16, 32, 56):  # compiles every BLOCK_M before graph capture
@@ -224,14 +247,15 @@ def install(draft) -> bool:
     draft.compute_candidates = head
     draft._mjolnir_candidate_head = head
     _log.info(
-        "Mjolnir dflash2 candidates: %s shortlist %d x %d e4m3 (+%.2f GiB), top-%d of %d rescored in fp32 from "
-        "the bf16 head; self-check overlap %.3f, value diff %.2e",
+        "Mjolnir dflash2 candidates: %s shortlist %d x %d e4m3 (+%.2f GiB), top-%d of %d rescored in %s from "
+        "the shared head; self-check overlap %.3f, value diff %.2e",
         m,
         w8.shape[0],
         w8.shape[1],
         (w8.numel() + scale.numel() * 4) / 2**30,
         head.top_k,
         head.width,
+        "bf16" if bf16_rescore else "fp32",
         worst_overlap,
         worst_diff,
     )
