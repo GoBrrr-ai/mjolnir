@@ -32,7 +32,7 @@ SUB_APP_COMMANDS = {
     "litellm": ["up", "down", "status", "logs", "config"],
     "perses": ["up", "down", "status", "logs"],
     "hw": ["setup", "status"],
-    "bench": ["perf", "ab", "accuracy", "e2e", "compare"],
+    "bench": ["perf", "ab", "accuracy", "e2e", "compare", "prefix"],
 }
 
 # Root commands (not sub-apps): their --help shows these options.

@@ -17,12 +17,13 @@
 | [`mjolnir serve down`](#mjolnir-serve-down) | Stop the vLLM container. |
 | [`mjolnir serve status`](#mjolnir-serve-status) | Container state + /health + current queue load. |
 | [`mjolnir serve logs`](#mjolnir-serve-logs) | Tail the vLLM container logs. |
-| [`mjolnir bench`](#mjolnir-bench) | gated end-to-end benchmarks: perf / ab / accuracy / e2e / compare, plus history + plot |
+| [`mjolnir bench`](#mjolnir-bench) | gated end-to-end benchmarks: perf / ab / accuracy / e2e / compare / prefix, plus history + plot |
 | [`mjolnir bench perf`](#mjolnir-bench-perf) | End-to-end perf bench (gated clean window, raw JSON, history log). |
 | [`mjolnir bench ab`](#mjolnir-bench-ab) | Headline A/B: restart the server per leg, gated perf bench for each, one history row-set per leg. |
 | [`mjolnir bench accuracy`](#mjolnir-bench-accuracy) | Model quality per serving config with tool-eval-bench: does fp6 KV / the fp8 lm_head keep the model's answers? |
 | [`mjolnir bench e2e`](#mjolnir-bench-e2e) | Official vLLM image vs the Mjolnir image, end to end: decode and prefill throughput, time to first token and inter-token latency per context x concurrency. Serves each image in turn (the server is restarted per leg), benchmarks it with llama-benchy, then prints the comparison and re-renders the README (infographic + table). |
 | [`mjolnir bench compare`](#mjolnir-bench-compare) | Official vLLM image vs Mjolnir image from the history — no new run. `--official-config NVFP4_DSPARK --config NVFP4_MJOLNIR_E2M3_DSPARK` compares the same drafter on both images; both sides are runs of one model. |
+| [`mjolnir bench prefix`](#mjolnir-bench-prefix) | Check prefix cache hits for a fresh prompt, an exact repeat and a late edit on the running server. |
 | [`mjolnir model`](#mjolnir-model) | Pick the active model / config. |
 | [`mjolnir model use`](#mjolnir-model-use) | Remember the active model/config (bare `mjolnir model` or no args here = arrow-key picker over configs: repo configs/ + user-local ~/.local/share/mjolnir/configs). |
 | [`mjolnir model list`](#mjolnir-model-list) | List every config (repo configs/ + the user-local dir; ● = the active one; the state file is printed below the table). |
@@ -271,9 +272,9 @@ Tail the vLLM container logs.
 
 ## `mjolnir bench`
 
-gated end-to-end benchmarks: perf / ab / accuracy / e2e / compare, plus history + plot
+gated end-to-end benchmarks: perf / ab / accuracy / e2e / compare / prefix, plus history + plot
 
-Sub-commands: [`mjolnir bench perf`](#mjolnir-bench-perf), [`mjolnir bench ab`](#mjolnir-bench-ab), [`mjolnir bench accuracy`](#mjolnir-bench-accuracy), [`mjolnir bench e2e`](#mjolnir-bench-e2e), [`mjolnir bench compare`](#mjolnir-bench-compare).
+Sub-commands: [`mjolnir bench perf`](#mjolnir-bench-perf), [`mjolnir bench ab`](#mjolnir-bench-ab), [`mjolnir bench accuracy`](#mjolnir-bench-accuracy), [`mjolnir bench e2e`](#mjolnir-bench-e2e), [`mjolnir bench compare`](#mjolnir-bench-compare), [`mjolnir bench prefix`](#mjolnir-bench-prefix).
 
 
 <a id="mjolnir-bench-perf"></a>
@@ -406,6 +407,25 @@ the same drafter on both images; both sides are runs of one model.
 | `--official-config` | official-side config (default: the stock baseline, NVFP4) |  |
 | `--json` / `-j` |  | off |
 | `--model` | whose runs to pair (default: the active model) |  |
+
+
+<a id="mjolnir-bench-prefix"></a>
+
+## `mjolnir bench prefix`
+
+Check prefix cache hits for a fresh prompt, an exact repeat and a late edit on the running server.
+
+| option | description | default |
+|---|---|---|
+| `--length` | input tokens, leave room for one output token | `16384` |
+| `--edit` | zero-based changed token (default: 80% of length) |  |
+| `--model` | the model (`vendor/Model`; default: the active one, `mjolnir model`) |  |
+| `--config` | the model config (default: the active one) |  |
+| `--port` | the server port (default: the active one) |  |
+| `--api-key` |  |  |
+| `--gate-timeout` |  | `3600.0` |
+| `--dry-run` | print what would run, run nothing | off |
+| `--json` / `-j` |  | off |
 
 
 <a id="mjolnir-model"></a>

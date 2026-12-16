@@ -33,6 +33,7 @@ trust or publish any number.
 | Story | File |
 |---|---|
 | The clean-window gate — why every bench waits, and never kills the server | [clean-window-gate.md](clean-window-gate.md) |
+| Check cache reuse after a late prompt edit (`mjolnir bench prefix`) | [edited-prefix.md](edited-prefix.md) |
 | Official vLLM image vs Mjolnir: decode, prefill, TTFT, ITL (`mjolnir bench e2e`) | [e2e-vs-vllm.md](e2e-vs-vllm.md) |
 | Try other speculative drafters — DSpark, DFlash2 (`bench e2e --optional`) | [spec-drafters.md](spec-drafters.md) |
 | A/B a custom image against the default image | [ab-image.md](ab-image.md) |
