@@ -68,18 +68,20 @@ def server_load(metrics_url: str) -> tuple[float, float] | None:
     return (out["num_requests_running"], out["num_requests_waiting"])
 
 
-_SPEC = {
+_COUNTERS = {
     "vllm:spec_decode_num_drafts_total": "drafts",
     "vllm:spec_decode_num_draft_tokens_total": "draft_tokens",
     "vllm:spec_decode_num_accepted_tokens_total": "accepted",
     "vllm:num_preemptions_total": "preemptions",
     "vllm:generation_tokens_total": "generation_tokens",
+    "vllm:prefix_cache_queries_total": "prefix_queries",
+    "vllm:prefix_cache_hits_total": "prefix_hits",
 }
 _POS = "vllm:spec_decode_num_accepted_tokens_per_pos_total"
 
 
 def server_counters(metrics_url: str) -> dict | None:
-    """Speculative-decoding / scheduler counters (summed over label sets), for
+    """Speculative-decoding, prefix cache and scheduler counters (summed over label sets), for
     before/after deltas around a bench. None if unreachable."""
     try:
         with urllib.request.urlopen(metrics_url, timeout=5) as r:
@@ -95,8 +97,8 @@ def server_counters(metrics_url: str) -> dict | None:
             val = float(line.rsplit(" ", 1)[1])
         except (IndexError, ValueError):
             continue
-        if name in _SPEC:
-            out[_SPEC[name]] = out.get(_SPEC[name], 0.0) + val
+        if name in _COUNTERS:
+            out[_COUNTERS[name]] = out.get(_COUNTERS[name], 0.0) + val
         elif name == _POS:
             m = re.search(r'position="(\d+)"', line)
             if m:
@@ -111,7 +113,7 @@ def spec_delta(before: dict | None, after: dict | None) -> dict | None:
     per-position acceptance rate, preemptions."""
     if not before or not after:
         return None
-    d = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in set(_SPEC.values())}
+    d = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in _COUNTERS.values()}
     if d.get("drafts", 0) <= 0:
         return {"preemptions": int(d.get("preemptions", 0))} if "preemptions" in after else None
     counts = {

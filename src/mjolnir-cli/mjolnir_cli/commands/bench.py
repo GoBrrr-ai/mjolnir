@@ -1,5 +1,5 @@
 """``mjolnir bench`` — the gated end-to-end legs: perf / ab / accuracy / e2e
-/ compare. Each leg restarts the server on purpose, in a window you own; the
+/ compare / prefix. The prefix probe uses a running server. The
 result tables and the post-run re-render live in
 :mod:`mjolnir_cli.commands.bench_report`."""
 
@@ -30,7 +30,7 @@ from mjolnir_cli.config import (
 from mjolnir_cli.e2e import MAX_CTX as _E2E_MAX_CTX
 
 app = typer.Typer(
-    help="gated end-to-end benchmarks: perf / ab / accuracy / e2e / compare, plus history + plot",
+    help="gated end-to-end benchmarks: perf / ab / accuracy / e2e / compare / prefix, plus history + plot",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -488,3 +488,39 @@ def bench_compare(
     the same drafter on both images; both sides are runs of one model."""
     model = settings(model, None, None, None).model
     raise typer.Exit(print_compare(load_layout(), config, as_json, official_config, model))
+
+
+@app.command("prefix")
+def bench_prefix(
+    length: int = typer.Option(16384, "--length", min=2, help="input tokens, leave room for one output token"),
+    edit: int | None = typer.Option(None, "--edit", min=1, help="zero-based changed token (default: 80% of length)"),
+    model: str | None = typer.Option(None, "--model"),
+    config: str | None = typer.Option(None, "--config"),
+    port: int | None = typer.Option(None, "--port"),
+    api_key: str | None = typer.Option(None, "--api-key"),
+    gate_timeout: float = typer.Option(3600.0, "--gate-timeout", min=1),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    as_json: bool = typer.Option(False, "--json", "-j"),
+):
+    """Check prefix cache hits for a fresh prompt, an exact repeat and a late edit on the running server."""
+    from mjolnir_cli.prefix import PrefixError, probe
+
+    s = settings(model, config, None, port)
+    if edit is None:
+        edit = length * 4 // 5
+    if edit >= length:
+        raise typer.BadParameter("--edit must be smaller than --length")
+    plan = {"model": s.served_model, "url": s.base_url, "length": length, "edit": edit}
+    if dry_run:
+        typer.echo(json.dumps(plan, indent=2))
+        return
+    try:
+        samples = probe(s, length, edit, api_key, gate_timeout)
+    except PrefixError as e:
+        typer.secho(str(e), fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from e
+    if as_json:
+        typer.echo(json.dumps({**plan, "samples": samples}, indent=2))
+        return
+    for sample in samples:
+        typer.echo(f"{sample['case']:>6}  {sample['cached_tokens']:,} / {length:,} cached tokens")
