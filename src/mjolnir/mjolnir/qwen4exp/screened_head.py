@@ -26,6 +26,11 @@ rejection sampler applies the same top-k/top-p to the target logits before it
 reads target probabilities (spec_decode/rejection_sampler.py:273), so a draft
 token outside the top k has target probability 0 with either head.
 
+With QWEN4EXP_LM_HEAD_SCREEN_MIN_TOKENS=1 a pure min_tokens mask can
+also use the screen. If at most s stop ids can be removed, every post-mask
+top-k logit lies in the pre-mask top-(k+s), including ties. The sampler
+still applies the actual mask at each position.
+
 QWEN4EXP_LM_HEAD_SCREEN_STATS=<sec> counts screened and full-head calls, the
 latter by the first disqualifying reason, and logs the totals periodically.
 """
@@ -45,6 +50,7 @@ logger = init_logger("vllm." + __name__)  # under vLLM's handler, like vllm.mjol
 SCREENED_ENV = "QWEN4EXP_LM_HEAD_SCREENED"
 SCREEN_K_ENV = "QWEN4EXP_LM_HEAD_SCREEN_K"
 SCREEN_CHECK_ENV = "QWEN4EXP_LM_HEAD_SCREEN_CHECK"
+SCREEN_MIN_TOKENS_ENV = "QWEN4EXP_LM_HEAD_SCREEN_MIN_TOKENS"
 SCREEN_STATS_ENV = "QWEN4EXP_LM_HEAD_SCREEN_STATS"
 
 # Logits-processor reasons for a full-head call, in sampler pipeline order
@@ -70,6 +76,8 @@ _STATS: "ScreenStats | None" = None
 # top_k=20; PR #60566 measured top-32 still 23% faster than the BF16 head at 64
 # rows on GB10. A larger k lowers the threshold and keeps more exact rows.
 DEFAULT_SCREEN_K = 32
+# Limit the new path to the checked width (top-20 plus two stop ids).
+MAX_MASKED_K = 22
 # Upstream cap on rows per screened call: beyond ~96 rows the BF16 GEMM is no
 # longer bandwidth bound and the screen loses (GB10, same DRAM class as Thor).
 MAX_TOKENS = 64
@@ -258,6 +266,11 @@ class ScreenedLMHead:
         num_blocks = triton.cdiv(self.vocab_size, self.BLOCK_V)
         self.max_top_k = min(max_top_k, num_blocks)
         self.min_top_k = min_top_k
+        self.screen_min_tokens = (
+            os.environ.get(SCREEN_MIN_TOKENS_ENV) == "1"
+            and weight.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(weight.device) == (11, 0)
+        )
         # One output ulp is at most eps * |logit|.
         self.tie = 2 * torch.finfo(weight.dtype).eps
         device = weight.device
@@ -309,7 +322,15 @@ class ScreenedLMHead:
         if num_tokens > self.max_num_tokens:
             return None, "rows_over_max"
         uses = sampler.uses_logits_processors[idx_mapping_np]
-        if np.any(uses):
+        extra = 0
+        has_processors = np.any(uses)
+        if has_processors and self.screen_min_tokens and hasattr(sampler, "screen_stop_count"):
+            # A zero on any flagged request means another processor
+            # can affect the result. Fall back for the whole batch.
+            stops = sampler.screen_stop_count[idx_mapping_np][uses]
+            if stops.min() > 0:
+                extra = int(stops.max())
+        if has_processors and not extra:
             reason = "logits_processor"
             codes = getattr(sampler, "screen_processor_reason", None)
             if detail and codes is not None:
@@ -321,16 +342,19 @@ class ScreenedLMHead:
         if sampler.get_logprobs_dims(idx_mapping_np) is not None:
             return None, "logprobs"
         sampled = idx_mapping_np[states.temperature.np[idx_mapping_np] != 0.0]
-        if sampled.size == 0:
-            return self.min_top_k, None
-        # Without top-k, top-p reads the whole distribution; min-p is applied
-        # before top-k.
-        top_k = int(states.top_k.np[sampled].max())
-        if top_k > self.max_top_k:
-            return None, "no_top_k" if top_k >= states.vocab_size else "top_k_over_max"
-        if np.any(states.min_p.np[sampled] != 0.0):
-            return None, "min_p"
-        return max(top_k, self.min_top_k), None
+        required = self.min_top_k
+        if sampled.size:
+            # Without top-k, top-p reads the whole distribution; min-p is applied
+            # before top-k.
+            top_k = int(states.top_k.np[sampled].max())
+            if top_k > self.max_top_k:
+                return None, "no_top_k" if top_k >= states.vocab_size else "top_k_over_max"
+            if np.any(states.min_p.np[sampled] != 0.0):
+                return None, "min_p"
+            required = max(top_k, required)
+        if extra and required + extra > min(MAX_MASKED_K, self.max_top_k):
+            return None, "min_tokens_over_max"
+        return required + extra, None
 
     def __call__(self, x: torch.Tensor, top_k: int = 1) -> torch.Tensor:
         num_tokens = x.shape[0]
@@ -578,18 +602,41 @@ def _install_hooks() -> None:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
+    # Match the built-in type exactly. A custom processor (including a
+    # subclass) may change arbitrary logits even if it has the same name.
+    mask_type = None
+    if os.environ.get(SCREEN_MIN_TOKENS_ENV) == "1":
+        from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+
+        mask_type = LogitBiasState
+
     def add_request(self, req_idx, sampling_params) -> None:
         # Sampler.add_request (0.34 sampler.py:99-110, incl. may_mask_logits)
         # with PR #60566's split: like needs_logits_processing, minus
         # temperature, top-k, top-p, min-p.
         if not hasattr(self, "uses_logits_processors"):
             self.uses_logits_processors = np.zeros_like(self.needs_logits_processing)
+            if mask_type is not None:
+                self.screen_stop_count = np.zeros(self.needs_logits_processing.shape, dtype=np.int32)
+        stop_count = 0
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         uses_processors = self.thinking_budget_state.add_request(req_idx, sampling_params)
         stats = _STATS is not None
         code = _REASON_CODE["thinking_budget"] if uses_processors else 0
         for processor in self.logits_processors:
             flagged = processor.add_request(req_idx, sampling_params)
+            if flagged and mask_type is not None:
+                if (
+                    not uses_processors
+                    and type(processor) is mask_type
+                    and sampling_params.min_tokens > 0
+                    and not sampling_params.logit_bias
+                    and not sampling_params.allowed_token_ids
+                    and sampling_params.structured_outputs is None
+                ):
+                    stop_count = len(sampling_params.all_stop_token_ids)
+                else:
+                    stop_count = 0
             if flagged and stats:
                 c = _REASON_CODE[_processor_reason(processor, sampling_params)]
                 code = c if code == 0 else min(code, c)
@@ -598,6 +645,8 @@ def _install_hooks() -> None:
             if not hasattr(self, "screen_processor_reason"):
                 self.screen_processor_reason = np.zeros(self.needs_logits_processing.shape, dtype=np.int8)
             self.screen_processor_reason[req_idx] = code
+        if mask_type is not None:
+            self.screen_stop_count[req_idx] = stop_count  # reset on slot reuse
         self.uses_logits_processors[req_idx] = uses_processors
         may_mask = self.sampling_states.masks_logits(req_idx) or uses_processors
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
