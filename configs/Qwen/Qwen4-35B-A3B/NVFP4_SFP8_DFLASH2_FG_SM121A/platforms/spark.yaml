@@ -1,0 +1,10 @@
+# Spark overlay for NVFP4_SFP8_DFLASH2_FG_SM121A: the base config passes
+# through unchanged (config.yaml is byte-identical to
+# ../NVFP4_SFP8_DFLASH2_FG/config.yaml — the sm_110 MoE gate is a comment
+# there, not an active key). The spark retarget lives entirely in this
+# config's .env (arch pins sm_121a/12.1a + side-fp8/hc-fp8 off) and in the
+# build_run_args spark branch. E3-verified on DGX Spark (GB10) 2026-12-26:
+# boot healthy ~2 min, full smoke pass, DFlash2 spec decode active (mean
+# acceptance length 5.08). The delta is empty; this file marks the config as
+# existing on spark.
+{}
