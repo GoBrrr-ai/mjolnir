@@ -16,7 +16,20 @@ baselines only; the stock vLLM image stays the default until a kernel lands.
 
 ## Serving on DGX Spark
 
-
+The Qwen4-35B-A3B NVFP4 recipe is **verified serving** on GB10 (E3,
+2026-12-26) through the retargeted config
+[`NVFP4_SFP8_DFLASH2_FG_SM121A`](../../../configs/Qwen/Qwen4-35B-A3B/NVFP4_SFP8_DFLASH2_FG_SM121A/README.md):
+`mjolnir serve up --model Qwen/Qwen4-35B-A3B --config NVFP4_SFP8_DFLASH2_FG_SM121A`.
+The serve path pins the sm_12x arch family for `platform == "spark"`
+(`CUTE_DSL_ARCH=sm_121a`, `TORCH_CUDA_ARCH_LIST=12.1a`,
+`FLASHINFER_CUDA_ARCH_LIST=12.1a`; dockerctl `build_run_args`), and the
+config's `.env` keeps the same pins plus one limitation: **the FP8
+side/hyperconnection online quant must stay off on sm_121**
+(`QWEN4EXP_SIDE_FP8=0`, `QWEN4EXP_HC_FP8=0`) — its CUTLASS w8a8
+block-scaled kernel returns "Invalid status" on this arch, so those layers
+run BF16. With that, the boot is healthy in ~2 min and DFlash2 speculative
+decoding works (mean acceptance length 5.08). A kernel for `sm_121` is still
+future work; this path serves the stock backends under the retargeted pins.
 
 ## Measured Models
 
