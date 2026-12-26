@@ -441,6 +441,21 @@ def build_run_args(
             "-e",
             "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False",
         ]
+    # Spark (GB10, sm_121): the E3-verified retarget (2026-12-26). The sm_110a
+    # pins above fail the cute-dsl quantize path on GB10 (cudaErrorNoKernel-
+    # ImageForDevice); the sm_12x family (CUTE_DSL_ARCH sm_121a, arch lists
+    # 12.1a) is what boots — see configs/Qwen/Qwen4-35B-A3B/
+    # NVFP4_SFP8_DFLASH2_FG_SM121A. A config's .env pins still win over this
+    # branch (config_env lands after it; docker's last -e wins).
+    if getattr(s, "platform", None) == "spark":
+        cmd += [
+            "-e",
+            "TORCH_CUDA_ARCH_LIST=12.1a",
+            "-e",
+            "FLASHINFER_CUDA_ARCH_LIST=12.1a",
+            "-e",
+            "CUTE_DSL_ARCH=sm_121a",
+        ]
     for kv in backend_env(s):
         cmd += ["-e", kv]
     for kv in extra_env:
